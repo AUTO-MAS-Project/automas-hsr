@@ -162,8 +162,21 @@ class HSRManager(TaskExecuteBase):
             provider=self.provider,
             storage_script_config=storage_config,
         )
-        self.script_config = await self.store.load_script_model()
-        self.user_config = await self.store.load_user_collection()
+        # HSR 的配置模型是 extra="forbid"：存储里出现当前版本不认识的键
+        # （典型场景是插件被回退到旧版本后读到新版本写下的配置）会抛
+        # pydantic.ValidationError。宿主 ScriptAdapterTask.main_task 不捕获
+        # check() 的异常，会直接落到 on_crash，用户只看到一个无来源的崩溃；
+        # 这里转成 check() 的可读失败文案，走 _report_check_failure 提示。
+        try:
+            self.script_config = await self.store.load_script_model()
+            self.user_config = await self.store.load_user_collection()
+        except ValueError as exc:  # ValidationError 是 ValueError 子类
+            logger.exception("HSR 配置加载失败，疑似配置结构与当前插件版本不匹配")
+            return (
+                "HSR 配置加载失败：存储中的配置与当前插件版本的结构不匹配"
+                "（常见于插件被回退到旧版本）。请在脚本配置页重新保存一次配置，"
+                f"或升级回原版本。原始错误：{exc}"
+            )
         snapshot = self.registry.snapshot(
             script_config=self.script_config,
         )

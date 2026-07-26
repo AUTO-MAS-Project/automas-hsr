@@ -73,6 +73,19 @@ from .stage_runtime import (
 
 logger = get_logger("HSR 自动代理")
 
+
+def _game_now() -> datetime:
+    """返回当前「游戏日」时刻。
+
+    崩坏：星穹铁道国服的日常/周常在北京时间 04:00 重置，宿主统一用 UTC+4
+    表达这个游戏日边界（app/core/config.py 的 isoweekday()/strftime("%A")、
+    app/configuration/roots/plan.py 均如此）。周常与历战余响的重置判定、
+    以及写回 Data 的日期/周标记都必须走这里，不能用 UTC+8 挂钟时间，
+    否则周一 00:00-04:00 会提前翻周。
+    """
+
+    return datetime.now(tz=UTC4)
+
 PHASE_TIMEOUT_CONFIG: dict[HSRPhase, tuple[str, int]] = {
     "daily": ("DailyTimeLimit", 20),
     "weekly": ("WeeklyTimeLimit", 60),
@@ -310,10 +323,10 @@ class HSRAutoProxyTask(TaskExecuteBase):
     def _period_markers(
         now_dt: datetime | None = None,
     ) -> tuple[str, str]:
-        """返回当前日期和 ISO 周标记。"""
+        """返回当前游戏日日期和 ISO 周标记（UTC+4 游戏日口径）。"""
 
         if now_dt is None:
-            now_dt = datetime.now(tz=UTC8)
+            now_dt = _game_now()
         iso_year, iso_week, _ = now_dt.isocalendar()
         return (
             now_dt.strftime("%Y-%m-%d"),
@@ -349,7 +362,7 @@ class HSRAutoProxyTask(TaskExecuteBase):
         """构造日常代理状态写回字段，口径与用户列表标签保持一致。"""
 
         if now_dt is None:
-            now_dt = datetime.now(tz=UTC4)
+            now_dt = _game_now()
 
         today = now_dt.strftime("%Y-%m-%d")
         last_proxy_date = str(user_config.get("Data", "LastProxyDate") or "")
@@ -559,7 +572,7 @@ class HSRAutoProxyTask(TaskExecuteBase):
             eow_target = "Monday"
 
         if now_dt is None:
-            now_dt = datetime.now(tz=UTC8)
+            now_dt = _game_now()
         iso_year, iso_week, _ = now_dt.isocalendar()
         now_week = f"{iso_year:04d}-W{iso_week:02d}"
 
@@ -594,7 +607,7 @@ class HSRAutoProxyTask(TaskExecuteBase):
         weekly_enabled = _has_enabled_phase_module(user_config, "weekly")
 
         if now_dt is None:
-            now_dt = datetime.now(tz=UTC8)
+            now_dt = _game_now()
         iso_year, iso_week, _ = now_dt.isocalendar()
         now_week = f"{iso_year:04d}-W{iso_week:02d}"
 

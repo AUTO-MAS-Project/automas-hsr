@@ -143,16 +143,21 @@ def build_sra_start_game_config(
         config["startGame"]["autologin"] = False
         return config
 
-    username_cipher = user_config._config_item_index["SRA"]["Id"].getValue(
-        if_decrypt=False
-    )
-    password_cipher = user_config._config_item_index["SRA"]["Password"].getValue(
-        if_decrypt=False
-    )
+    # 只使用 RuntimeConfigModel 的公开读取面：宿主 Config v2 authoritative 下
+    # ScriptConfigStore.read_user_data 已按 if_decrypt=True 解密，get() 拿到的就是明文。
+    # 不能再走 ConfigBase 的旧内部索引结构 —— 那个属性在 authoritative 下根本不存在
+    # （RuntimeConfigModel.__getattr__ 会转发到 pydantic 模型并抛 AttributeError），
+    # 而且 MAS 密文绑定了 AUTO-MAS 专属 DPAPI entropy，SRA 本体也无法解密。
+    username = str(user_config.get("SRA", "Id") or "")
+    password = str(user_config.get("SRA", "Password") or "")
+    if not username.strip() or not password.strip():
+        raise ValueError(
+            "SRA 切号模式要求账号与密码均非空，请检查用户配置中的 SRA 账号/密码"
+        )
     config["startGame"]["relogin"] = True
     config["startGame"]["autologin"] = True
-    config["startGame"]["username"] = str(username_cipher)
-    config["startGame"]["password"] = str(password_cipher)
+    config["startGame"]["username"] = username
+    config["startGame"]["password"] = password
     return config
 
 

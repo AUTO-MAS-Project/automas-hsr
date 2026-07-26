@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field as PydanticField
 
 from app.plugins.fields import PluginField
-from app.utils.constants import UTC4, UTC8
+from app.utils.constants import UTC4
 
 
 class HSRModel(BaseModel):
@@ -187,7 +187,9 @@ def build_hsr_tags(config: Any) -> str:
         }
     )
 
-    now = datetime.now(tz=UTC8)
+    # 周标记必须与 autoproxy._game_now() 一致，用 UTC+4 游戏日口径；
+    # 用 UTC+8 会让周一 00:00-04:00 的标签比写入方提前一周翻转。
+    now = datetime.now(tz=UTC4)
     iso_year, iso_week, _ = now.isocalendar()
     current_week = f"{iso_year:04d}-W{iso_week:02d}"
     eow_done = bool(config.get("Data", "EchoOfWarCompletedThisWeek")) and (
