@@ -21,12 +21,12 @@
 
 import asyncio
 import uuid
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from app.core import Broadcast, Config
-from app.models.ConfigBase import MultipleConfig
 from app.models.task import LogRecord, ScriptItem, TaskExecuteBase, UserItem
 from app.utils import get_logger
 from app.utils.constants import UTC8
@@ -45,7 +45,7 @@ class HSRManualReviewTask(TaskExecuteBase):
         self,
         script_info: ScriptItem,
         script_config,
-        user_config: MultipleConfig,
+        user_config: Mapping[uuid.UUID, Any],
         user_item: UserItem,
         runtime: HSRRuntimeState,
     ) -> None:

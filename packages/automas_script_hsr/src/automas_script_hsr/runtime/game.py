@@ -41,10 +41,13 @@ HSR_GAME_PROCESS_NAME = "StarRail.exe"
 
 
 def _is_config_value_readable(user_config: Any, group: str, key: str) -> bool:
-    """检查配置项当前存储值是否能通过自身 validator。"""
+    """检查 RuntimeConfigModel/结构化配置当前是否能读取目标字段。"""
 
-    item = user_config._config_item_index[group][key]
-    return item.validator.validate(item.value)
+    try:
+        user_config.get(group, key)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    return True
 
 
 def resolve_game_executable_path(script_config: Any) -> Path:

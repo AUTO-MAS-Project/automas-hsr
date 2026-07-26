@@ -6,7 +6,6 @@ from typing import Any
 
 from app.core import Config
 from app.core.script_types import script_type_registry
-from app.models.plugin_script_config import PluginScriptConfig
 from app.plugins import (
     PluginHttpRequest,
     PluginHttpResponse,
@@ -17,6 +16,7 @@ from app.plugins.realtime import schedule_plugin_snapshot
 from app.plugins.script_config_store import ScriptConfigStore
 
 from .registry import HSRRegistryService
+from .runtime.config_access import resolve_script_storage
 from .schema import HSRConfig, HSRUserConfig
 
 
@@ -171,11 +171,11 @@ class Plugin(ScriptAdapterPlugin):
 
     async def _load_script(self, script_id: str) -> tuple[ScriptConfigStore, Any]:
         script_uid = uuid.UUID(script_id)
-        storage = Config.ScriptConfig[script_uid]
-        if not isinstance(storage, PluginScriptConfig):
-            raise ValueError("脚本不是 HSR 插件配置")
-        if str(storage.get("Meta", "PluginTypeKey") or "").strip() != "HSR":
-            raise ValueError("脚本不是 HSR 插件配置")
+        storage = resolve_script_storage(
+            Config,
+            script_uid,
+            expected_type_key="HSR",
+        )
         if self.provider is None:
             raise LookupError("HSR provider 当前未注册")
         store = ScriptConfigStore(

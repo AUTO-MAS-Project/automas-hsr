@@ -24,13 +24,13 @@
 
 import asyncio
 import uuid
+from collections.abc import Mapping
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from app.core import Config
-from app.models.ConfigBase import MultipleConfig
 from app.models.task import LogRecord, ScriptItem, TaskExecuteBase, UserItem
 from app.services.system import System
 from app.utils import ProcessManager, get_logger, is_process_running
@@ -102,7 +102,7 @@ class HSRAutoProxyTask(TaskExecuteBase):
         self,
         script_info: ScriptItem,
         script_config: Any,
-        user_config: MultipleConfig[Any],
+        user_config: Mapping[uuid.UUID, Any],
         user_item: UserItem,
         runtime: HSRRuntimeState,
     ) -> None:
@@ -472,17 +472,21 @@ class HSRAutoProxyTask(TaskExecuteBase):
         self,
         user_id: str,
         user_name: str,
-        eow_enabled: bool,
+        eow_required: bool,
         result: HSRNativeRunResult,
         script: Literal["M7A", "SRA"],
+        *,
+        monitor_eow_completion: bool = False,
     ) -> None:
-        """外部脚本确认历战余响完成后，登记完成态。"""
+        """按真实日志登记 EOW 完成态，不把“仅监测”误报为未完成。"""
 
-        if not eow_enabled:
+        if not eow_required and not monitor_eow_completion:
             return
 
         completed, reason = detect_echo_of_war_completion(result, script)
         if not completed:
+            if not eow_required:
+                return
             self._record_module_result(
                 user_id=user_id,
                 user_name=user_name,
@@ -636,7 +640,18 @@ class HSRAutoProxyTask(TaskExecuteBase):
         uid: str,
         daily_eow_enabled: bool,
     ) -> tuple[bool, bool]:
-        """判断体力模块实际可执行内容；缺少关卡配置时跳过而不是失败。"""
+        """判断体力模块实际可执行内容；缺少关卡配置时跳过而不是失败。
+
+        培养目标模式（CultivationTarget.Enabled=True）下，引擎会用自己的
+        原生培养目标识别流程生成任务，因此即使 main_configured 为 false 也不
+        跳过 Daily。SRA 的原生培养目标会自行把 EOW 加入执行计划，且没有只排除
+        EOW 的配置开关；此时由 SRA 接管执行时机，MAS 只依据实际日志监测并回写
+        完成状态。M7A 仍由 MAS 的周常开关与手动 EOW 关卡控制。
+        """
+
+        cultivation_enabled = bool(
+            self.script_config.get("CultivationTarget", "Enabled")
+        )
 
         if assigned_script == "SRA":
             main_configured = (
@@ -652,8 +667,21 @@ class HSRAutoProxyTask(TaskExecuteBase):
             main_configured = resolve_m7a_main_stage(user_cfg) is not None
             eow_configured = resolve_m7a_eow_stage(user_cfg) is not None
 
-        effective_eow_enabled = daily_eow_enabled and eow_configured
-        if daily_eow_enabled and not eow_configured:
+        if cultivation_enabled:
+            main_configured = True
+
+        sra_target_owns_eow = cultivation_enabled and assigned_script == "SRA"
+        effective_eow_enabled = (
+            daily_eow_enabled
+            if sra_target_owns_eow
+            else daily_eow_enabled and eow_configured
+        )
+        if sra_target_owns_eow:
+            self._append_log(
+                f"用户「{user_name}」已启用 SRA 原生培养目标；"
+                "历战余响执行时机由 SRA 培养目标接管，MAS 将按实际日志回写完成状态"
+            )
+        elif daily_eow_enabled and not eow_configured:
             reason = "本周需要历战余响，但未配置历战余响关卡，已跳过"
             self._append_log(f"用户「{user_name}」历战余响跳过：{reason}")
             self._record_module_result(
@@ -711,6 +739,7 @@ class HSRAutoProxyTask(TaskExecuteBase):
                 effective_engines=self.runtime.effective_engines,
             )
             module_daily_eow_enabled = daily_eow_enabled
+            monitor_eow_completion = False
             if module.key == "Daily":
                 main_configured, module_daily_eow_enabled = (
                     self._resolve_daily_runnable_parts(
@@ -734,6 +763,15 @@ class HSRAutoProxyTask(TaskExecuteBase):
                         reason=reason,
                     )
                     continue
+                monitor_eow_completion = (
+                    module_daily_eow_enabled
+                    or (
+                        assigned == "SRA"
+                        and bool(
+                            self.script_config.get("CultivationTarget", "Enabled")
+                        )
+                    )
+                )
 
             items.append(
                 HSRRunItem(
@@ -754,6 +792,7 @@ class HSRAutoProxyTask(TaskExecuteBase):
                         user_id=uid,
                         user_name=user_name,
                         daily_eow_enabled=module_daily_eow_enabled,
+                        monitor_eow_completion=monitor_eow_completion,
                     ),
                     extra={"daily_eow_enabled": module_daily_eow_enabled},
                 )
@@ -770,6 +809,7 @@ class HSRAutoProxyTask(TaskExecuteBase):
         user_id: str,
         user_name: str,
         daily_eow_enabled: bool,
+        monitor_eow_completion: bool = False,
     ):
         """Build core-owned completion handling for a normalized module result."""
 
@@ -780,6 +820,7 @@ class HSRAutoProxyTask(TaskExecuteBase):
                 daily_eow_enabled,
                 result,
                 engine,
+                monitor_eow_completion=monitor_eow_completion,
             )
         if module_key in ("DivergentUniverse", "CurrencyWars"):
             def on_weekly_success(result: HSRNativeRunResult) -> None:

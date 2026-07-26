@@ -1,12 +1,25 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from typing import Any, Awaitable, Callable, Literal, Protocol, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Awaitable,
+    Callable,
+    Literal,
+    Protocol,
+    runtime_checkable,
+)
+
+if TYPE_CHECKING:
+    from .managed_update import HSRManagedUpdateLayout
 
 
 HSREngine = Literal["SRA", "M7A"]
 HSRPhase = Literal["daily", "weekly"]
 HSRRunStatus = Literal["completed", "failed", "incomplete", "skipped"]
+HSRUpdateMode = Literal["external", "managed", "custom-fork"]
+HSRUpdateChannel = Literal["stable", "prerelease"]
 HSRLogCallback = Callable[[str], None]
 
 
@@ -41,6 +54,129 @@ class HSRAdapterDescriptor:
         data = asdict(self)
         data["capabilities"] = sorted(self.capabilities)
         return data
+
+
+@dataclass(frozen=True, slots=True)
+class HSRTrustedArtifact:
+    """One release asset pinned by an AUTO-MAS plugin release."""
+
+    asset_id: int
+    name: str
+    download_url: str
+    size: int
+    sha256: str
+    content_type: str = "application/zip"
+
+    def __post_init__(self) -> None:
+        if self.asset_id <= 0:
+            raise ValueError("asset_id 必须为正整数")
+        if not self.name.strip():
+            raise ValueError("可信资产名称不能为空")
+        if not self.download_url.startswith("https://"):
+            raise ValueError("可信资产下载地址必须使用 HTTPS")
+        if self.size <= 0:
+            raise ValueError("可信资产大小必须为正整数")
+        digest = self.sha256.strip().lower()
+        if len(digest) != 64 or any(
+            character not in "0123456789abcdef" for character in digest
+        ):
+            raise ValueError("可信资产 SHA-256 必须是 64 位十六进制字符串")
+        object.__setattr__(self, "sha256", digest)
+
+    def asdict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class HSRTrustedRelease:
+    """Release metadata pinned in the signed/versioned plugin distribution."""
+
+    engine: HSREngine
+    release_id: int
+    tag: str
+    version: str
+    channel: HSRUpdateChannel
+    published_at: str
+    upstream_immutable: bool
+    artifacts: tuple[HSRTrustedArtifact, ...]
+
+    def __post_init__(self) -> None:
+        if self.release_id <= 0:
+            raise ValueError("release_id 必须为正整数")
+        if not self.tag.strip() or not self.version.strip():
+            raise ValueError("可信 release 的 tag/version 不能为空")
+        if not self.published_at.strip():
+            raise ValueError("可信 release 的发布时间不能为空")
+        if not self.artifacts:
+            raise ValueError("可信 release 至少需要一个固定资产")
+        asset_ids = [artifact.asset_id for artifact in self.artifacts]
+        if len(asset_ids) != len(set(asset_ids)):
+            raise ValueError("可信 release 不能包含重复 asset_id")
+
+    def asdict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class HSRUpdateDescriptor:
+    """Adapter-owned update policy exposed without performing network I/O."""
+
+    engine: HSREngine
+    repository_url: str
+    default_mode: HSRUpdateMode = "external"
+    available_modes: tuple[HSRUpdateMode, ...] = (
+        "external",
+        "custom-fork",
+        "managed",
+    )
+    default_channel: HSRUpdateChannel = "stable"
+    prerelease_opt_in: bool = True
+    release_check_enabled: bool = False
+    managed_enabled: bool = False
+    managed_block_reason: str | None = None
+    trusted_asset_metadata: bool = False
+    trusted_releases: tuple[HSRTrustedRelease, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.default_mode not in self.available_modes:
+            raise ValueError("default_mode 必须包含在 available_modes 中")
+        if self.trusted_asset_metadata and not self.trusted_releases:
+            raise ValueError("声明可信资产元数据时必须提供固定 release 清单")
+        if self.trusted_releases and not self.trusted_asset_metadata:
+            raise ValueError("固定 release 清单必须显式声明可信资产元数据")
+        release_ids = [release.release_id for release in self.trusted_releases]
+        if len(release_ids) != len(set(release_ids)):
+            raise ValueError("可信 release 清单不能包含重复 release_id")
+        if any(
+            release.engine != self.engine for release in self.trusted_releases
+        ):
+            raise ValueError("可信 release 与更新描述器的引擎不一致")
+        if self.managed_enabled and not self.trusted_asset_metadata:
+            raise ValueError("启用 Managed 更新前必须具备可信资产元数据")
+        if not self.managed_enabled and not str(
+            self.managed_block_reason or ""
+        ).strip():
+            raise ValueError("禁用 Managed 更新时必须声明阻断原因")
+
+    def asdict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class HSRInstallationSnapshot:
+    """Read-only snapshot of one configured external script installation."""
+
+    engine: HSREngine
+    installed: bool
+    ready: bool
+    root_path: str
+    executable_path: str
+    version: str | None
+    version_source: str | None
+    message: str
+
+    def asdict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +299,17 @@ class HSRTaskCatalogProvider(Protocol):
         slot: str,
     ) -> tuple[HSRStageCategory, ...] | Awaitable[tuple[HSRStageCategory, ...]]: ...
 
+
+@runtime_checkable
+class HSRUpdateProvider(Protocol):
+    """Read-only installation inspection and update-policy contract."""
+
+    descriptor: HSRUpdateDescriptor
+    managed_layout: HSRManagedUpdateLayout
+
+    def inspect(self, script_config: Any) -> HSRInstallationSnapshot: ...
+
+
 @runtime_checkable
 class HSRControllerSession(Protocol):
     """单次控制器运行会话。"""
@@ -201,6 +348,7 @@ class HSRAdapterGroup:
     owner: str
     task_catalog: HSRTaskCatalogProvider
     controller: HSRController
+    update_provider: HSRUpdateProvider | None = None
 
     @property
     def descriptor(self) -> HSRAdapterDescriptor:

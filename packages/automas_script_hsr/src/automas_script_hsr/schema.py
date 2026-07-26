@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field as PydanticField
 
 from app.plugins.fields import PluginField
 from app.utils.constants import UTC4, UTC8
@@ -94,6 +94,33 @@ class HSRTaskMappingConfig(HSRModel):
     )
 
 
+class HSRCultivationTargetConfig(HSRModel):
+    Enabled: bool = PluginField(
+        default=False,
+        title="启用培养目标",
+        help=(
+            "由当前 TaskMapping.Daily 选中的引擎使用其原生培养目标能力。"
+            "SRA 模式下历战余响也由 SRA 培养目标决定，MAS 仅按实际日志回写完成状态"
+        ),
+    )
+    M7ARecognitionScheme: Literal["instance", "drop"] = PluginField(
+        default="instance",
+        title="M7A 识别方案",
+        help="instance=按副本名称识别，drop=按副本素材识别",
+    )
+    M7AOrnamentWeeklyCount: Annotated[int, PydanticField(ge=0, le=7)] = PluginField(
+        default=1,
+        title="M7A 饰品提取周次数",
+        min=0,
+        max=7,
+    )
+    M7AUseUserStageWhenOnlyRelics: bool = PluginField(
+        default=False,
+        title="M7A 仅遗器时使用手动副本",
+        help="当培养目标只识别到侵蚀隧洞和饰品提取时，是否改用用户手动配置的副本",
+    )
+
+
 class HSRConfig(HSRModel):
     Info: HSRInfoConfig = PluginField(default_factory=HSRInfoConfig, title="基础信息")
     SRA: HSRSRAConfig = PluginField(default_factory=HSRSRAConfig, title="SRA")
@@ -103,6 +130,10 @@ class HSRConfig(HSRModel):
     TaskMapping: HSRTaskMappingConfig = PluginField(
         default_factory=HSRTaskMappingConfig,
         title="任务引擎映射",
+    )
+    CultivationTarget: HSRCultivationTargetConfig = PluginField(
+        default_factory=HSRCultivationTargetConfig,
+        title="培养目标",
     )
 
 

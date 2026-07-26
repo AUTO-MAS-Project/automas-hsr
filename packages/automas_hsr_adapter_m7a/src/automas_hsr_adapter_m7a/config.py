@@ -128,6 +128,9 @@ M7A_DAILY_PATCH_WHITELIST: frozenset[str] = frozenset({
     "echo_of_war_enable",
     "echo_of_war_timestamp",
     "build_target_enable",
+    "build_target_scheme",
+    "build_target_ornament_weekly_count",
+    "build_target_use_user_instance_when_only_erosion_and_ornament",
     "instance_type",
     "instance_names",
     "instance_names_challenge_count",
@@ -146,9 +149,20 @@ def build_m7a_daily_patch(
     daily_eow_enabled: bool,
     main_stage: tuple[str, str] | None = None,
     eow_name: str | None = None,
+    cultivation_target: dict | None = None,
 ) -> dict:
-    """构造 M7A routine 的运行配置 patch。"""
+    """构造 M7A routine 的运行配置 patch。
+
+    ``cultivation_target`` 为公共配置 ``HSRCultivationTargetConfig`` 序列化
+    后的字典（或 None）。当 ``Enabled`` 为 true 时，MAS 接管四个 M7A 原生
+    ``build_target_*`` 键；为 false 或缺省时显式写入
+    ``build_target_enable=False`` 以避免上一轮脏状态。
+    """
+
     eow_enabled = bool(daily_eow_enabled)
+    cultivation_enabled = bool(
+        cultivation_target is not None and cultivation_target.get("Enabled")
+    )
 
     # 配置不完整时直接报错，避免刷错副本。
     if eow_enabled and eow_name is None:
@@ -199,12 +213,12 @@ def build_m7a_daily_patch(
         new_instance_names[main_type] = main_name
         new_instance_counts[main_type] = count_max
         patch["power_enable"] = True
-    elif not eow_enabled:
-        patch["power_enable"] = False
-    else:
+    elif cultivation_enabled or eow_enabled:
         patch["power_enable"] = True
         patch["instance_type"] = M7A_NO_OP_INSTANCE_TYPE
         new_instance_names[M7A_NO_OP_INSTANCE_TYPE] = M7A_NO_OP_INSTANCE_NAME
+    else:
+        patch["power_enable"] = False
 
     if eow_enabled:
         assert eow_name is not None, "前置校验保证启用历战余响时 eow_name 不为 None"
@@ -218,6 +232,35 @@ def build_m7a_daily_patch(
         patch["instance_names"] = new_instance_names
     if new_instance_counts:
         patch["instance_names_challenge_count"] = new_instance_counts
+
+    # 培养目标接管：MAS 完全控制四个 build_target_* 键，显式写入以避免上一轮脏状态。
+    if cultivation_enabled:
+        assert cultivation_target is not None
+        raw_scheme = cultivation_target.get("M7ARecognitionScheme")
+        if raw_scheme is None or raw_scheme == "":
+            scheme = "instance"
+        elif raw_scheme in ("instance", "drop"):
+            scheme = raw_scheme
+        else:
+            raise ValueError(f"build_target_scheme 非法: {raw_scheme!r}")
+        ornament_count = cultivation_target.get("M7AOrnamentWeeklyCount")
+        if (
+            not isinstance(ornament_count, int)
+            or isinstance(ornament_count, bool)
+            or ornament_count < 0
+            or ornament_count > 7
+        ):
+            raise ValueError(
+                f"build_target_ornament_weekly_count 越界: {ornament_count!r}"
+            )
+        patch["build_target_enable"] = True
+        patch["build_target_scheme"] = scheme
+        patch["build_target_ornament_weekly_count"] = ornament_count
+        patch["build_target_use_user_instance_when_only_erosion_and_ornament"] = bool(
+            cultivation_target.get("M7AUseUserStageWhenOnlyRelics")
+        )
+    else:
+        patch["build_target_enable"] = False
 
     return patch
 

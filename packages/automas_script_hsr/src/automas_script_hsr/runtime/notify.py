@@ -20,14 +20,14 @@
 
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from app.core import Config
-from app.models.ConfigBase import MultipleConfig
-from app.models.config import Webhook
 from app.services import Notify
 from app.utils import get_logger
 from jinja2 import Environment, PackageLoader, select_autoescape
+from .config_access import StructuredConfigMapping, load_structured_collection
 
 logger = get_logger("HSR 通知工具")
 _TEMPLATE_ENV = Environment(
@@ -42,8 +42,10 @@ def render_hsr_mail_template(name: str, context: dict[str, Any]) -> str:
     return _TEMPLATE_ENV.get_template(name).render(context)
 
 
-async def load_user_custom_webhooks(user_config: Any) -> list[Webhook]:
-    """把插件 JSON 字段恢复为通知服务使用的 Webhook 配置对象。"""
+async def load_user_custom_webhooks(
+    user_config: Any,
+) -> list[StructuredConfigMapping]:
+    """把插件 JSON 字段恢复为不依赖宿主旧模型的结构化 Webhook 映射。"""
 
     raw = user_config.get("Notify", "CustomWebhooks")
     if isinstance(raw, str):
@@ -52,12 +54,9 @@ async def load_user_custom_webhooks(user_config: Any) -> list[Webhook]:
         except json.JSONDecodeError:
             logger.warning("HSR 用户自定义 Webhook 配置不是有效 JSON，已跳过")
             return []
-    if not isinstance(raw, dict):
+    if not isinstance(raw, Mapping):
         return []
-
-    collection = MultipleConfig([Webhook])
-    await collection.load(raw)
-    return list(collection.values())
+    return list(load_structured_collection(raw))
 
 
 async def push_notification(

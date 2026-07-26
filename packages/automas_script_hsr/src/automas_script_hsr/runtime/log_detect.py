@@ -63,6 +63,9 @@ HSR_CHINESE_FAILURE_MARKERS: tuple[str, ...] = (
     "主循环超时",
     "强制退出",
     "未识别到战斗按钮",
+    # ---- SRA 原生培养目标无可执行内容（进程可能仍以 0 退出）----
+    "未找到任何培养目标任务",
+    "未识别到可执行任务",
     # ---- SRA 货币战争 final_failure（参考 HSR-外部脚本日志语义审计.md 2.5）----
     "[页面定位] 检测超时",            # CurrencyWars.py:159
     "等待挑战结束超时",               # CurrencyWars.py:708
@@ -116,7 +119,6 @@ HSR_SCREENSHOT_WINDOW_UNAVAILABLE_MARKERS: tuple[str, ...] = (
 HSR_DAILY_FINAL_SUCCESS_M7A: tuple[str, ...] = (
     "每日实训尚未刷新",                # daily.py:40/69
     "每日实训未开启",                  # daily.py:42/71
-    "清体力未开启，跳过历战余响和清体力",  # daily.py:63
 )
 HSR_DAILY_FINAL_SUCCESS_SRA: tuple[str, ...] = (
     "任务完成：领取每日实训奖励",      # ReceiveRewardsTask.py:230
@@ -184,6 +186,11 @@ def has_failure_output(*texts: str) -> bool:
     """判断外部脚本输出中是否包含明确的失败语义。"""
 
     full_text = "\n".join(str(text) for text in texts if text)
+    if (
+        "培养目标OCR识别为空" in full_text
+        and "识别到所需物品:" not in full_text
+    ):
+        return True
     has_noninteractive_eof = all(
         marker in full_text for marker in HSR_EOF_FAILURE_CONTEXT_MARKERS[:2]
     ) or (

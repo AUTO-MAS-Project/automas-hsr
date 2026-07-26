@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from .contracts import HSRController, HSRTaskCatalogProvider
+from .contracts import HSRController, HSRTaskCatalogProvider, HSRUpdateProvider
 
 
 class HSRAdapterPlugin:
@@ -12,14 +12,21 @@ class HSRAdapterPlugin:
     needs = ["hsr.registry.v1"]
     task_catalog_factory: Callable[[], HSRTaskCatalogProvider]
     controller_factory: Callable[[], HSRController]
+    update_provider_factory: Callable[[], HSRUpdateProvider] | None = None
     task_catalog_service: str
     controller_service: str
+    update_service: str | None = None
     display_name: str
 
     def __init__(self, ctx: Any) -> None:
         self.ctx = ctx
         self.catalog = self.task_catalog_factory()
         self.controller = self.controller_factory()
+        self.update_provider = (
+            self.update_provider_factory()
+            if self.update_provider_factory is not None
+            else None
+        )
 
     async def on_start(self) -> None:
         registry = self.ctx.get("hsr.registry.v1")
@@ -32,10 +39,13 @@ class HSRAdapterPlugin:
                 owner=self.ctx.instance_id,
                 task_catalog=self.catalog,
                 controller=self.controller,
+                update_provider=self.update_provider,
             )
             registered = True
             self.ctx.set(self.task_catalog_service, self.catalog)
             self.ctx.set(self.controller_service, self.controller)
+            if self.update_service is not None:
+                self.ctx.set(self.update_service, self.update_provider)
         except Exception:
             if registered:
                 registry.unregister_owner(self.ctx.instance_id)
@@ -67,3 +77,5 @@ class HSRAdapterPlugin:
     def _clear_services(self) -> None:
         self.ctx.set(self.task_catalog_service, None)
         self.ctx.set(self.controller_service, None)
+        if self.update_service is not None:
+            self.ctx.set(self.update_service, None)
