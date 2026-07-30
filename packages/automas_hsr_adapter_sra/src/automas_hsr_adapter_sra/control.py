@@ -175,10 +175,17 @@ class HSRSRAControl:
                 user_cfg,
                 daily_eow_enabled=daily_eow_enabled,
             )
+            cultivation_enabled = bool(
+                self.script_config.get("CultivationTarget", "Enabled")
+            )
             tasklist = cfg.get("trailblazePower", {}).get("tasklist") or []
-            if not tasklist:
+            if not tasklist and not cultivation_enabled:
                 self._append_log(f"用户「{user_name}」体力模块无可执行副本，跳过")
                 return None
+            if not tasklist and cultivation_enabled:
+                self._append_log(
+                    f"用户「{user_name}」培养目标已启用，由 SRA 原生识别流程决定副本"
+                )
         else:
             cfg = build_sra_module_config(module, self.script_config, user_cfg)
 

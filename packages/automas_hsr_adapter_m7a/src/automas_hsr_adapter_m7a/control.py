@@ -41,6 +41,31 @@ from automas_script_hsr.runtime.stage_runtime import (
 logger = get_logger("HSR M7A 控制")
 
 
+def _read_cultivation_target(script_config: Any) -> dict | None:
+    """从 script_config 提取 CultivationTarget 段，返回原始字段字典。
+
+    与 ``script_config.get("M7A", "Path")`` 风格一致：缺省段返回 None，
+    其余字段保留原始值（可能为 None），由 ``build_m7a_daily_patch`` 负责
+    默认值填充与边界校验（fail closed）。
+    """
+
+    enabled = script_config.get("CultivationTarget", "Enabled")
+    if enabled is None:
+        return None
+    return {
+        "Enabled": bool(enabled),
+        "M7ARecognitionScheme": script_config.get(
+            "CultivationTarget", "M7ARecognitionScheme"
+        ),
+        "M7AOrnamentWeeklyCount": script_config.get(
+            "CultivationTarget", "M7AOrnamentWeeklyCount"
+        ),
+        "M7AUseUserStageWhenOnlyRelics": script_config.get(
+            "CultivationTarget", "M7AUseUserStageWhenOnlyRelics"
+        ),
+    }
+
+
 class HSRM7AControl:
     """M7A 执行项创建与 config.yaml patch 控制。"""
 
@@ -144,6 +169,7 @@ class HSRM7AControl:
             daily_eow_enabled=daily_eow_enabled,
             main_stage=main_stage,
             eow_name=resolve_m7a_eow_stage(user_cfg),
+            cultivation_target=_read_cultivation_target(self.script_config),
         )
         self.write_m7a_patch(m7a_config_path, daily_patch)
         if not module.m7a_tasks:
@@ -175,6 +201,7 @@ class HSRM7AControl:
         *,
         user_name: str,
         module: HSRTaskModule,
+        timeout_seconds: int,
         m7a_path: str,
         m7a_runner: M7ARunner,
         patch: dict,
@@ -229,9 +256,24 @@ class HSRM7AControl:
 
         if module.key == "Daily":
             daily_main_stage = resolve_m7a_main_stage(user_cfg)
-            if daily_main_stage is None and not daily_eow_enabled:
+            cultivation_enabled = bool(
+                self.script_config.get("CultivationTarget", "Enabled")
+            )
+            if (
+                daily_main_stage is None
+                and not daily_eow_enabled
+                and not cultivation_enabled
+            ):
                 self._append_log(f"用户「{user_name}」体力模块无可执行副本，跳过")
                 return None
+            if (
+                daily_main_stage is None
+                and not daily_eow_enabled
+                and cultivation_enabled
+            ):
+                self._append_log(
+                    f"用户「{user_name}」培养目标已启用，由 M7A 原生识别流程决定副本"
+                )
 
             async def run_m7a_daily():
                 return await self.execute_m7a_daily(

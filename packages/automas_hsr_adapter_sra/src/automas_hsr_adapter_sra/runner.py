@@ -189,9 +189,20 @@ def build_sra_module_config(
                 target[keys[-1]] = value
 
     if module.key == "Daily":
-        config["trailblazePower"]["tasklist"] = _build_sra_trailblaze_tasklist(
-            user_config, eow_enabled=daily_eow_enabled
+        cultivation_enabled = bool(
+            script_config.get("CultivationTarget", "Enabled")
         )
+        if cultivation_enabled:
+            # 培养目标模式：由 SRA 原生识别流程统一决定副本，
+            # 不向 tasklist 注入手动副本（含 EOW），避免与原生识别冲突。
+            config["trailblazePower"]["useBuildTarget"] = True
+            config["trailblazePower"]["tasklist"] = []
+        else:
+            # 手动副本模式：严格保持现有行为，显式重置避免上一轮脏状态。
+            config["trailblazePower"]["useBuildTarget"] = False
+            config["trailblazePower"]["tasklist"] = _build_sra_trailblaze_tasklist(
+                user_config, eow_enabled=daily_eow_enabled
+            )
         config["trailblazePower"]["replenish.enabled"] = False
         config["trailblazePower"]["replenish.way"] = 0
         config["trailblazePower"]["replenish.times"] = 0

@@ -9,27 +9,31 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = {
     "automas_hsr": {
         "name": "automas-hsr",
+        "version": "0.1.6",
         "entry_point": None,
         "dependencies": {
-            "automas-script-hsr>=0.1.0,<0.2.0",
-            "automas-hsr-adapter-sra>=0.1.0,<0.2.0",
-            "automas-hsr-adapter-m7a>=0.1.0,<0.2.0",
+            "automas-script-hsr>=0.1.5,<0.2.0",
+            "automas-hsr-adapter-sra>=0.1.5,<0.2.0",
+            "automas-hsr-adapter-m7a>=0.1.6,<0.2.0",
         },
     },
     "automas_script_hsr": {
         "name": "automas-script-hsr",
+        "version": "0.1.5",
         "entry_point": "automas_script_hsr.plugin:Plugin",
         "dependencies": {"jinja2>=3.1", "pydantic>=2"},
     },
     "automas_hsr_adapter_sra": {
         "name": "automas-hsr-adapter-sra",
+        "version": "0.1.5",
         "entry_point": "automas_hsr_adapter_sra.plugin:Plugin",
-        "dependencies": {"automas-script-hsr>=0.1.0,<0.2.0"},
+        "dependencies": {"automas-script-hsr>=0.1.5,<0.2.0"},
     },
     "automas_hsr_adapter_m7a": {
         "name": "automas-hsr-adapter-m7a",
+        "version": "0.1.6",
         "entry_point": "automas_hsr_adapter_m7a.plugin:Plugin",
-        "dependencies": {"automas-script-hsr>=0.1.0,<0.2.0", "PyYAML>=6"},
+        "dependencies": {"automas-script-hsr>=0.1.5,<0.2.0", "PyYAML>=6"},
     },
 }
 
@@ -42,6 +46,7 @@ class PackageMetadataTests(unittest.TestCase):
                 data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
                 project = data["project"]
                 self.assertEqual(project["name"], expected["name"])
+                self.assertEqual(project["version"], expected["version"])
                 if expected["entry_point"] is None:
                     self.assertNotIn("entry-points", project)
                     self.assertEqual(data["tool"]["setuptools"]["packages"], [])

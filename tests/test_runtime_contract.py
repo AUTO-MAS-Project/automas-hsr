@@ -95,8 +95,15 @@ class _LifecycleRegistry:
         self.close_results: list[tuple[str, ...]] = []
         self.unregister_calls = 0
 
-    def register_group(self, *, owner, task_catalog, controller) -> None:
-        _ = task_catalog, controller
+    def register_group(
+        self,
+        *,
+        owner,
+        task_catalog,
+        controller,
+        update_provider=None,
+    ) -> None:
+        _ = task_catalog, controller, update_provider
         self.owner = owner
 
     async def close_owner_sessions(self, owner: str) -> tuple[str, ...]:

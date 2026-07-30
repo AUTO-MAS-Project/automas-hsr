@@ -12,6 +12,7 @@ from .contracts import (
     HSRController,
     HSREngine,
     HSRTaskCatalogProvider,
+    HSRUpdateProvider,
 )
 
 
@@ -63,6 +64,7 @@ class HSRRegistryService:
         owner: str,
         task_catalog: HSRTaskCatalogProvider,
         controller: HSRController,
+        update_provider: HSRUpdateProvider | None = None,
     ) -> HSRAdapterGroup:
         """原子注册同一引擎的任务目录与控制器。"""
 
@@ -72,12 +74,24 @@ class HSRRegistryService:
             raise TypeError("HSR 任务目录未实现 HSRTaskCatalogProvider")
         if not isinstance(controller, HSRController):
             raise TypeError("HSR 控制器未实现 HSRController")
+        if update_provider is not None and not isinstance(
+            update_provider, HSRUpdateProvider
+        ):
+            raise TypeError("HSR 更新提供器未实现 HSRUpdateProvider")
 
         task_engine = task_catalog.descriptor.engine
         controller_engine = controller.descriptor.engine
         if task_engine != controller_engine:
             raise ValueError(
                 f"HSR 任务目录与控制器引擎不一致: {task_engine}/{controller_engine}"
+            )
+        if (
+            update_provider is not None
+            and update_provider.descriptor.engine != task_engine
+        ):
+            raise ValueError(
+                "HSR 更新提供器与任务目录引擎不一致: "
+                f"{update_provider.descriptor.engine}/{task_engine}"
             )
 
         with self._lock:
@@ -90,6 +104,7 @@ class HSRRegistryService:
                 owner=owner,
                 task_catalog=task_catalog,
                 controller=controller,
+                update_provider=update_provider,
             )
             self._groups[task_engine] = group
             self._changed()
@@ -195,6 +210,16 @@ class HSRRegistryService:
                 ready, ready_reason = group.controller.probe(script_config)
             adapter_data = descriptor.asdict()
             adapter_data.update({"ready": ready, "ready_reason": ready_reason})
+            if group.update_provider is not None:
+                installation = (
+                    group.update_provider.inspect(script_config).asdict()
+                    if script_config is not None
+                    else None
+                )
+                adapter_data["update"] = {
+                    "policy": group.update_provider.descriptor.asdict(),
+                    "installation": installation,
+                }
             adapters.append(adapter_data)
 
             for task in group.task_catalog.list_tasks():

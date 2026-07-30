@@ -22,13 +22,12 @@
 
 import asyncio
 import uuid
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from app.core import Config
-from app.models.ConfigBase import MultipleConfig
-from app.models.plugin_script_config import PluginScriptConfig
 from app.models.task import LogRecord, ScriptItem, TaskExecuteBase, UserItem
 from app.plugins.script_config_store import ScriptConfigStore
 from app.services import Notify
@@ -45,6 +44,7 @@ from .tasks import (
     script_supports,
 )
 from .notify import push_notification
+from .config_access import resolve_script_storage
 from .locks import acquire_external_path_locks, release_external_path_locks
 from .game import (
     check_user_credentials,
@@ -90,7 +90,7 @@ class HSRManager(TaskExecuteBase):
         self.begin_time: str = ""
         self.crashed: bool = False
         self.script_config: Any | None = None
-        self.user_config: MultipleConfig[Any] | None = None
+        self.user_config: Mapping[uuid.UUID, Any] | None = None
         self.store: ScriptConfigStore | None = None
         self.effective_engines: tuple[str, ...] = ()
         # 真实执行成功后的完成态写回队列。执行链路只登记意图，等待 final_task()
@@ -149,12 +149,14 @@ class HSRManager(TaskExecuteBase):
             return "HSR 暂不支持该任务模式，请检查任务配置"
 
         script_id = uuid.UUID(self.script_info.script_id)
-        if script_id not in Config.ScriptConfig:
-            return "脚本配置不存在，可能已被删除"
-
-        storage_config = Config.ScriptConfig[script_id]
-        if not isinstance(storage_config, PluginScriptConfig):
-            return "脚本配置类型错误，不是 HSR 插件脚本类型"
+        try:
+            storage_config = resolve_script_storage(
+                Config,
+                script_id,
+                expected_type_key="HSR",
+            )
+        except (LookupError, ValueError) as exc:
+            return str(exc)
 
         self.store = ScriptConfigStore(
             provider=self.provider,
@@ -187,7 +189,7 @@ class HSRManager(TaskExecuteBase):
                 effective_engines=self.effective_engines,
             ):
                 continue
-            raw_assigned = script_config._config_item_index["TaskMapping"][module.key].value
+            raw_assigned = script_config.get("TaskMapping", module.key)
             if len(self.effective_engines) > 1 and not script_supports(
                 module.key, raw_assigned
             ):
@@ -243,8 +245,7 @@ class HSRManager(TaskExecuteBase):
             and user_config.get("Info", "RemainedDay") != 0
         )
 
-    @staticmethod
-    def _user_needs_sra(user_config, script_config: Any) -> bool:
+    def _user_needs_sra(self, user_config, script_config: Any) -> bool:
         """判断用户是否需要 SRA StartGame 登录/切号。"""
 
         for module in HSR_TASK_MODULES:
@@ -340,7 +341,6 @@ class HSRManager(TaskExecuteBase):
                 f"用户「{item.user_name}」HSR 完成态已写回：{item.reason}"
             )
 
-        await Config.ScriptConfig.save()
         self._completion_writebacks.clear()
 
     async def prepare(self):
@@ -528,7 +528,6 @@ class HSRManager(TaskExecuteBase):
         if self.store is None:
             return
         await self.store.save_user_models(self.user_config)
-        await Config.ScriptConfig.save()
         logger.success("HSR 人工检查结果已写回用户配置")
 
     async def _unlock_script_config(self) -> bool:

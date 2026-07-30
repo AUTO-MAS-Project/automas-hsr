@@ -4,7 +4,9 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
+from scripts.build_all import build_environment
 from scripts.smoke_wheels import (
     ADAPTER_DISTRIBUTIONS,
     CORE_DISTRIBUTION,
@@ -16,6 +18,30 @@ from scripts.smoke_wheels import (
 
 
 class WheelSmokeContractTests(unittest.TestCase):
+    def test_build_environment_preserves_explicit_reproducible_epoch(self) -> None:
+        with (
+            patch.dict(
+                "scripts.build_all.os.environ",
+                {"SOURCE_DATE_EPOCH": "1700000000"},
+                clear=True,
+            ),
+            patch("scripts.build_all.subprocess.run") as git,
+        ):
+            environment = build_environment()
+
+        self.assertEqual(environment["SOURCE_DATE_EPOCH"], "1700000000")
+        self.assertEqual(environment["PYTHONHASHSEED"], "0")
+        git.assert_not_called()
+
+    def test_build_environment_rejects_invalid_explicit_epoch(self) -> None:
+        with patch.dict(
+            "scripts.build_all.os.environ",
+            {"SOURCE_DATE_EPOCH": "not-an-integer"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "must be an integer"):
+                build_environment()
+
     def test_workspace_dependencies_are_excluded_from_external_wheelhouse(self) -> None:
         requirements = _external_requirements(
             [
@@ -73,6 +99,8 @@ Requires-Dist: automas-script-hsr>=0.1.0,<0.2.0
         self.assertIn("--mode local-adapter-resolution", ci)
         self.assertIn("--mode local-meta-resolution", ci)
         self.assertIn("--mode metadata-only", publish)
+        self.assertIn("SOURCE_DATE_EPOCH", ci)
+        self.assertIn("SOURCE_DATE_EPOCH", publish)
         self.assertEqual(
             ADAPTER_DISTRIBUTIONS,
             ("automas-hsr-adapter-sra", "automas-hsr-adapter-m7a"),

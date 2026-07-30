@@ -28,7 +28,7 @@ wheels = [
 
 [[package]]
 name = "automas-hsr"
-version = "0.1.0"
+version = "0.1.6"
 source = { editable = "packages/automas_hsr" }
 dependencies = [
     { name = "automas-hsr-adapter-m7a" },
@@ -45,7 +45,7 @@ requires-dist = [
 
 [[package]]
 name = "automas-hsr-adapter-m7a"
-version = "0.1.0"
+version = "0.1.6"
 source = { editable = "packages/automas_hsr_adapter_m7a" }
 dependencies = [
     { name = "automas-script-hsr" },
@@ -60,7 +60,7 @@ requires-dist = [
 
 [[package]]
 name = "automas-hsr-adapter-sra"
-version = "0.1.0"
+version = "0.1.5"
 source = { editable = "packages/automas_hsr_adapter_sra" }
 dependencies = [
     { name = "automas-script-hsr" },
@@ -71,16 +71,18 @@ requires-dist = [{ name = "automas-script-hsr", editable = "packages/automas_scr
 
 [[package]]
 name = "automas-script-hsr"
-version = "0.1.0"
+version = "0.1.5"
 source = { editable = "packages/automas_script_hsr" }
 dependencies = [
     { name = "jinja2" },
+    { name = "packaging" },
     { name = "pydantic" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "jinja2", specifier = ">=3.1" },
+    { name = "packaging", specifier = ">=24" },
     { name = "pydantic", specifier = ">=2" },
 ]
 
