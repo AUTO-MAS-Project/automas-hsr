@@ -269,6 +269,7 @@ from automas_hsr_adapter_sra.runner import (
     run_sra_single_task,
 )
 from automas_hsr_adapter_sra.control import HSRSRAControl
+from automas_script_hsr.runtime.game import resolve_sra_start_mode
 from automas_script_hsr.contracts import HSRRunResult, HSRNativeRunPlan
 
 # If runner was already imported by another test module using the incomplete
@@ -380,32 +381,26 @@ class _EmptyStageUserConfig(_ScriptConfig):
         )
 
 
-class _FakeCipherItem:
-    """模拟 MAS 加密配置项，getValue(if_decrypt=False) 返回密文。"""
+class _RuntimeUserConfig(_ScriptConfig):
+    """RuntimeConfigModel 语义的用户配置替身（用于 build_sra_start_game_config）。
 
-    def __init__(self, cipher_value: str) -> None:
-        self._cipher = cipher_value
-
-    def getValue(self, if_decrypt: bool = True) -> str:
-        return self._cipher
-
-
-class _CipherUserConfig(_ScriptConfig):
-    """带账号密码密文的用户配置替身（用于 build_sra_start_game_config）。"""
+    宿主 Config v2 authoritative 下 ScriptConfigStore.load_user_model 返回的是
+    app.plugins.script_config_store.RuntimeConfigModel：只有 get(group, field)
+    这一个公开读取面，且 read_user_data(if_decrypt=True) 已解密，拿到的是明文；
+    任何未知属性都会经 __getattr__ 转发给 pydantic 模型并抛 AttributeError
+    （例如已废弃的 ConfigBase 内部结构 _config_item_index）。
+    """
 
     def __init__(self) -> None:
         super().__init__(
             {
-                "Info": {"Name": "cipher-user"},
-                "SRA": {"Id": "plain_id_value", "Password": "plain_pw_value"},
+                "Info": {"Name": "runtime-user"},
+                "SRA": {"Id": "plain_id_SECRET_123", "Password": "plain_pw_SECRET_456"},
             }
         )
-        self._config_item_index = {
-            "SRA": {
-                "Id": _FakeCipherItem("cipher_id_SECRET_123"),
-                "Password": _FakeCipherItem("cipher_pw_SECRET_456"),
-            }
-        }
+
+    def __getattr__(self, name: str) -> Any:
+        raise AttributeError(f"'HSRUserConfig' object has no attribute {name!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -618,17 +613,19 @@ class CultivationTargetFailureOutputTests(unittest.TestCase):
 class SensitiveFieldReprTests(unittest.TestCase):
     """敏感字段（username/password）不进入 SRACommandResult 或 HSRRunResult 的 repr。"""
 
-    def test_start_game_config_contains_ciphers_but_result_repr_does_not(self) -> None:
+    def test_start_game_config_contains_credentials_but_result_repr_does_not(
+        self,
+    ) -> None:
         script_config = _ScriptConfig({"Game": {"Path": "C:/Game"}})
-        user_config = _CipherUserConfig()
+        user_config = _RuntimeUserConfig()
 
         cfg = build_sra_start_game_config(script_config, user_config, mode="switch")
 
-        # 配置字典中确实包含密文（写入文件供 SRA 读取）
-        self.assertEqual(cfg["startGame"]["username"], "cipher_id_SECRET_123")
-        self.assertEqual(cfg["startGame"]["password"], "cipher_pw_SECRET_456")
+        # 配置字典中确实包含账号密码（写入文件供 SRA 读取）
+        self.assertEqual(cfg["startGame"]["username"], "plain_id_SECRET_123")
+        self.assertEqual(cfg["startGame"]["password"], "plain_pw_SECRET_456")
 
-        # SRACommandResult 不持有 config 内容，repr 不应包含密文
+        # SRACommandResult 不持有 config 内容，repr 不应包含账号密码
         result = SRACommandResult(
             task_class="StartGameTask",
             config_path="/tmp/fake.json",
@@ -637,8 +634,8 @@ class SensitiveFieldReprTests(unittest.TestCase):
             output="done",
         )
         repr_text = repr(result)
-        self.assertNotIn("cipher_id_SECRET_123", repr_text)
-        self.assertNotIn("cipher_pw_SECRET_456", repr_text)
+        self.assertNotIn("plain_id_SECRET_123", repr_text)
+        self.assertNotIn("plain_pw_SECRET_456", repr_text)
         self.assertNotIn("SECRET", repr_text)
 
     def test_hsr_run_result_repr_hides_native_result(self) -> None:
@@ -662,22 +659,70 @@ class SensitiveFieldReprTests(unittest.TestCase):
         # summary 来自 output（正常日志），但 native_result 本身被隐藏
         self.assertIn("done", repr_text)
 
-    def test_start_game_remembered_mode_has_no_ciphers(self) -> None:
+    def test_start_game_remembered_mode_has_no_credentials(self) -> None:
         script_config = _ScriptConfig({"Game": {"Path": "C:/Game"}})
-        user_config = _CipherUserConfig()
+        user_config = _RuntimeUserConfig()
 
         cfg = build_sra_start_game_config(
             script_config, user_config, mode="remembered"
         )
 
         # 基础配置始终包含 username/password 键，但 remembered 模式
-        # 不写入密文，保持为空字符串
+        # 不写入账号密码，保持为空字符串
         self.assertEqual(cfg["startGame"]["username"], "")
         self.assertEqual(cfg["startGame"]["password"], "")
-        self.assertNotIn("cipher_id_SECRET_123", json.dumps(cfg))
-        self.assertNotIn("cipher_pw_SECRET_456", json.dumps(cfg))
+        self.assertNotIn("plain_id_SECRET_123", json.dumps(cfg))
+        self.assertNotIn("plain_pw_SECRET_456", json.dumps(cfg))
         self.assertFalse(cfg["startGame"]["relogin"])
         self.assertFalse(cfg["startGame"]["autologin"])
+
+
+class StartGameRuntimeConfigModelTests(unittest.TestCase):
+    """回归：switch 模式只能走 RuntimeConfigModel 公开读取面。"""
+
+    def test_switch_mode_does_not_touch_legacy_config_item_index(self) -> None:
+        """用户配置没有 _config_item_index 时也必须能构造 switch 配置。
+
+        宿主 Config v2 authoritative 下 user_config 是 RuntimeConfigModel，
+        访问 _config_item_index 会抛 AttributeError；旧实现在这里必崩。
+        """
+
+        script_config = _ScriptConfig({"Game": {"Path": "C:/Game"}})
+        user_config = _RuntimeUserConfig()
+
+        with self.assertRaises(AttributeError):
+            _ = user_config._config_item_index
+
+        cfg = build_sra_start_game_config(script_config, user_config, mode="switch")
+
+        self.assertTrue(cfg["startGame"]["relogin"])
+        self.assertTrue(cfg["startGame"]["autologin"])
+        self.assertEqual(cfg["startGame"]["username"], "plain_id_SECRET_123")
+        self.assertEqual(cfg["startGame"]["password"], "plain_pw_SECRET_456")
+
+    def test_switch_mode_rejects_empty_credentials(self) -> None:
+        """账号或密码为空时给出可读错误，而不是把空串塞给 SRA 自动登录。"""
+
+        script_config = _ScriptConfig({"Game": {"Path": "C:/Game"}})
+        empty_user = _ScriptConfig(
+            {"Info": {"Name": "empty"}, "SRA": {"Id": "", "Password": ""}}
+        )
+
+        with self.assertRaises(ValueError) as ctx:
+            build_sra_start_game_config(script_config, empty_user, mode="switch")
+        self.assertIn("账号与密码均非空", str(ctx.exception))
+
+    def test_start_game_switch_matches_resolve_sra_start_mode(self) -> None:
+        """resolve_sra_start_mode 判定 switch 的用户，必须能构造出 switch 配置。"""
+
+        script_config = _ScriptConfig({"Game": {"Path": "C:/Game"}})
+        user_config = _RuntimeUserConfig()
+
+        mode = resolve_sra_start_mode(user_config, "runtime-user")
+        self.assertEqual(mode, "switch")
+
+        cfg = build_sra_start_game_config(script_config, user_config, mode=mode)
+        self.assertEqual(cfg["startGame"]["username"], "plain_id_SECRET_123")
 
 
 # ---------------------------------------------------------------------------
