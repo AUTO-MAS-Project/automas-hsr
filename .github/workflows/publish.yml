@@ -17,6 +17,13 @@ on:
         required: true
         type: string
   push:
+    branches:
+      - main
+    paths:
+      - packages/automas_hsr/pyproject.toml
+      - packages/automas_script_hsr/pyproject.toml
+      - packages/automas_hsr_adapter_sra/pyproject.toml
+      - packages/automas_hsr_adapter_m7a/pyproject.toml
     tags:
       - "automas-hsr-v*"
       - "automas-script-hsr-v*"
@@ -27,17 +34,21 @@ permissions:
   contents: read
 
 concurrency:
-  group: publish-${{ github.ref }}-${{ inputs.package || 'tag' }}
+  group: pypi-publish
   cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
     outputs:
-      package: ${{ steps.release.outputs.package }}
-      environment: ${{ steps.release.outputs.environment }}
-      version: ${{ steps.release.outputs.version }}
-      artifact_name: ${{ steps.release.outputs.artifact_name }}
+      script_selected: ${{ steps.release.outputs.script_selected }}
+      script_artifact: ${{ steps.release.outputs.script_artifact }}
+      sra_selected: ${{ steps.release.outputs.sra_selected }}
+      sra_artifact: ${{ steps.release.outputs.sra_artifact }}
+      m7a_selected: ${{ steps.release.outputs.m7a_selected }}
+      m7a_artifact: ${{ steps.release.outputs.m7a_artifact }}
+      meta_selected: ${{ steps.release.outputs.meta_selected }}
+      meta_artifact: ${{ steps.release.outputs.meta_artifact }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -50,54 +61,191 @@ jobs:
           enable-cache: true
       - run: uv sync --locked --all-packages --group dev
       - id: release
-        name: Resolve and validate release target
+        name: Resolve version changes and release order
         env:
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
           INPUT_PACKAGE: ${{ inputs.package }}
           INPUT_VERSION: ${{ inputs.version }}
         run: >-
           uv run python scripts/release.py
           --event-name "$EVENT_NAME"
           --ref "$RELEASE_REF"
+          --before-sha "$BEFORE_SHA"
           --package "$INPUT_PACKAGE"
           --version "$INPUT_VERSION"
       - name: Verify tag commit belongs to main
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/')
         run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-      - run: uv run python -m unittest discover -s tests -v
-      - name: Build selected distribution
-        env:
-          PACKAGE_DIR: ${{ steps.release.outputs.package_dir }}
-        run: uv run python -m build "$PACKAGE_DIR" --outdir dist
-      - run: uv run twine check dist/*
-      - name: Metadata-only smoke test for the selected wheel
-        env:
-          PACKAGE: ${{ steps.release.outputs.package }}
+      - name: Run repository tests
+        if: steps.release.outputs.has_targets == 'true'
+        run: uv run python -m unittest discover -s tests -v
+
+      - name: Build automas-script-hsr
+        if: steps.release.outputs.script_selected == 'true'
         run: >-
-          uv run python scripts/smoke_wheels.py dist
+          uv run python -m build packages/automas_script_hsr
+          --outdir dist/script
+      - name: Check automas-script-hsr metadata
+        if: steps.release.outputs.script_selected == 'true'
+        run: uv run twine check dist/script/*
+      - name: Smoke test automas-script-hsr wheel
+        if: steps.release.outputs.script_selected == 'true'
+        run: >-
+          uv run python scripts/smoke_wheels.py dist/script
           --mode metadata-only
-          --expected-package "$PACKAGE"
+          --expected-package automas-script-hsr
       - uses: actions/upload-artifact@v4
+        if: steps.release.outputs.script_selected == 'true'
         with:
-          name: ${{ steps.release.outputs.artifact_name }}
-          path: dist/*
+          name: ${{ steps.release.outputs.script_artifact }}
+          path: dist/script/*
           if-no-files-found: error
           retention-days: 7
 
-  publish:
+      - name: Build automas-hsr-adapter-sra
+        if: steps.release.outputs.sra_selected == 'true'
+        run: >-
+          uv run python -m build packages/automas_hsr_adapter_sra
+          --outdir dist/sra
+      - name: Check automas-hsr-adapter-sra metadata
+        if: steps.release.outputs.sra_selected == 'true'
+        run: uv run twine check dist/sra/*
+      - name: Smoke test automas-hsr-adapter-sra wheel
+        if: steps.release.outputs.sra_selected == 'true'
+        run: >-
+          uv run python scripts/smoke_wheels.py dist/sra
+          --mode metadata-only
+          --expected-package automas-hsr-adapter-sra
+      - uses: actions/upload-artifact@v4
+        if: steps.release.outputs.sra_selected == 'true'
+        with:
+          name: ${{ steps.release.outputs.sra_artifact }}
+          path: dist/sra/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Build automas-hsr-adapter-m7a
+        if: steps.release.outputs.m7a_selected == 'true'
+        run: >-
+          uv run python -m build packages/automas_hsr_adapter_m7a
+          --outdir dist/m7a
+      - name: Check automas-hsr-adapter-m7a metadata
+        if: steps.release.outputs.m7a_selected == 'true'
+        run: uv run twine check dist/m7a/*
+      - name: Smoke test automas-hsr-adapter-m7a wheel
+        if: steps.release.outputs.m7a_selected == 'true'
+        run: >-
+          uv run python scripts/smoke_wheels.py dist/m7a
+          --mode metadata-only
+          --expected-package automas-hsr-adapter-m7a
+      - uses: actions/upload-artifact@v4
+        if: steps.release.outputs.m7a_selected == 'true'
+        with:
+          name: ${{ steps.release.outputs.m7a_artifact }}
+          path: dist/m7a/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Build automas-hsr
+        if: steps.release.outputs.meta_selected == 'true'
+        run: >-
+          uv run python -m build packages/automas_hsr
+          --outdir dist/meta
+      - name: Check automas-hsr metadata
+        if: steps.release.outputs.meta_selected == 'true'
+        run: uv run twine check dist/meta/*
+      - name: Smoke test automas-hsr wheel
+        if: steps.release.outputs.meta_selected == 'true'
+        run: >-
+          uv run python scripts/smoke_wheels.py dist/meta
+          --mode metadata-only
+          --expected-package automas-hsr
+      - uses: actions/upload-artifact@v4
+        if: steps.release.outputs.meta_selected == 'true'
+        with:
+          name: ${{ steps.release.outputs.meta_artifact }}
+          path: dist/meta/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish_script:
+    name: Publish automas-script-hsr
     needs: build
+    if: needs.build.outputs.script_selected == 'true'
     runs-on: ubuntu-latest
     environment:
-      name: ${{ needs.build.outputs.environment }}
+      name: pypi-script-hsr
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ needs.build.outputs.artifact_name }}
+          name: ${{ needs.build.outputs.script_artifact }}
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
+          skip-existing: true
+
+  publish_sra:
+    name: Publish automas-hsr-adapter-sra
+    needs: [build, publish_script]
+    if: ${{ always() && needs.build.result == 'success' && needs.build.outputs.sra_selected == 'true' && (needs.publish_script.result == 'success' || needs.publish_script.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-adapter-sra
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.sra_artifact }}
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          skip-existing: true
+
+  publish_m7a:
+    name: Publish automas-hsr-adapter-m7a
+    needs: [build, publish_script, publish_sra]
+    if: ${{ always() && needs.build.result == 'success' && needs.build.outputs.m7a_selected == 'true' && (needs.publish_script.result == 'success' || needs.publish_script.result == 'skipped') && (needs.publish_sra.result == 'success' || needs.publish_sra.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-adapter-m7a
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.m7a_artifact }}
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          skip-existing: true
+
+  publish_meta:
+    name: Publish automas-hsr
+    needs: [build, publish_script, publish_sra, publish_m7a]
+    if: ${{ always() && needs.build.result == 'success' && needs.build.outputs.meta_selected == 'true' && (needs.publish_script.result == 'success' || needs.publish_script.result == 'skipped') && (needs.publish_sra.result == 'success' || needs.publish_sra.result == 'skipped') && (needs.publish_m7a.result == 'success' || needs.publish_m7a.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-hsr
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.meta_artifact }}
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          skip-existing: true
