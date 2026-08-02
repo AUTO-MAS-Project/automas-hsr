@@ -26,6 +26,119 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+
+M7A_MANAGED_STAGE_KEYS: frozenset[str] = frozenset({
+    # These values are owned by the embedded "体力与培养目标" stage editor and
+    # the MAS weekly-state coordinator.  Exposing them a second time as raw
+    # M7A fields would create two conflicting sources of truth.
+    "power_enable",
+    "power_plan",
+    "instance_type",
+    "instance_names",
+    "instance_names_challenge_count",
+    "echo_of_war_enable",
+    "echo_of_war_timestamp",
+    "echo_of_war_start_day_of_week",
+    "currencywars_remembrance_trailblazer_name",
+})
+
+
+def managed_modules_for_key(key: str) -> tuple[str, ...]:
+    """Map a native M7A key to the MAS task pages that may configure it.
+
+    This classification is shared by discovery and execution so a field can
+    never be displayed without also being accepted by the runtime writer.
+    """
+
+    if key in M7A_MANAGED_STAGE_KEYS:
+        return ()
+    if key.endswith("_timestamp") or key == "last_run_timestamp":
+        return ()
+    if key.startswith("weekly_divergent_"):
+        return ("DivergentUniverse",) if key != "weekly_divergent_enable" else ()
+    if key.startswith("currencywars_"):
+        return ("CurrencyWars",) if key != "currencywars_enable" else ()
+    if key == "activity_enable":
+        return ("Daily", "ReceiveRewards")
+    if key.startswith("activity_dailycheckin_") or key.startswith(
+        "activity_journey_highlights_"
+    ):
+        return ("ReceiveRewards",)
+    if key.startswith("activity_"):
+        return ("Daily",)
+    if key.startswith("reward_") or key.startswith("daily_"):
+        if key in {"reward_enable", "daily_enable"}:
+            return ()
+        return ("ReceiveRewards",)
+    daily_prefixes = (
+        "power_",
+        "instance_",
+        "build_target_",
+        "tp_",
+        "borrow_",
+        "merge_immersifier",
+        "use_reserved_trailblaze_power",
+        "use_fuel",
+        "break_down_level_four_relicset",
+        "calyx_golden_preference",
+    )
+    if key == "instance_type" or key.startswith(daily_prefixes):
+        return ("Daily",)
+    return ()
+
+
+def _user_managed_options(user_config: Any, module_key: str) -> dict[str, Any]:
+    if user_config is None:
+        return {}
+    raw = user_config.get("Managed", "Options")
+    if not isinstance(raw, dict):
+        return {}
+    engine = raw.get("M7A")
+    if not isinstance(engine, dict):
+        return {}
+    module = engine.get(module_key)
+    return dict(module) if isinstance(module, dict) else {}
+
+
+def _same_value_kind(value: Any, reference: Any) -> bool:
+    if isinstance(reference, bool):
+        return isinstance(value, bool)
+    if isinstance(reference, int):
+        return isinstance(value, int) and not isinstance(value, bool)
+    if isinstance(reference, float):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(reference, list):
+        return isinstance(value, list)
+    if isinstance(reference, dict):
+        return isinstance(value, dict)
+    return isinstance(value, str) if isinstance(reference, str) else True
+
+
+def resolve_managed_options(
+    native_config: Mapping[str, Any],
+    user_config: Any,
+    module_key: str,
+) -> dict[str, Any]:
+    """Overlay one user's values onto fields discovered from native config."""
+
+    native = {
+        str(key): value
+        for key, value in native_config.items()
+        if module_key in managed_modules_for_key(str(key))
+    }
+    overrides = _user_managed_options(user_config, module_key)
+    unknown = sorted(set(overrides).difference(native))
+    if unknown:
+        raise ValueError(
+            f"M7A {module_key} 包含当前原生配置不支持的字段：{'、'.join(unknown)}"
+        )
+    effective = dict(native)
+    for key, value in overrides.items():
+        if not _same_value_kind(value, native[key]):
+            raise ValueError(f"M7A {module_key}.{key} 的值类型与原生配置不一致")
+        effective[key] = value
+    return effective
+
 _EOW_WEEKDAY_MAP: dict[str, int] = {
     "Monday": 1,
     "Tuesday": 2,
@@ -318,32 +431,148 @@ M7A_CURRENCY_WARS_FAST_MODE: bool = False
 M7A_CURRENCY_WARS_BONUS_ENABLE: bool = True  # 积分奖励启用
 
 
-def build_receive_rewards_patch(user_config=None) -> dict[str, Any]:
+def _script_option(script_config, group: str, key: str, default):
+    """读取一项脚本级 M7A 任务配置，并兼容尚未持久化新字段的旧配置。"""
+
+    if script_config is None:
+        return default
+    value = script_config.get(group, key)
+    return default if value is None else value
+
+
+def build_receive_rewards_patch(
+    user_config=None,
+    *,
+    script_config=None,
+    redeem_codes_enabled: bool = True,
+) -> dict[str, Any]:
     """构建 M7A 领取奖励 patch。"""
+
+    _ = user_config
+    run_daily_training = bool(
+        _script_option(
+            script_config,
+            "M7AReceiveRewards",
+            "RunDailyTraining",
+            True,
+        )
+    )
+    daily_check_in = bool(
+        _script_option(
+            script_config,
+            "M7AReceiveRewards",
+            "DailyCheckIn",
+            True,
+        )
+    )
+    rewards = {
+        "reward_dispatch_enable": bool(
+            _script_option(
+                script_config,
+                "M7AReceiveRewards",
+                "Dispatch",
+                True,
+            )
+        ),
+        "reward_mail_enable": bool(
+            _script_option(
+                script_config,
+                "M7AReceiveRewards",
+                "Mail",
+                True,
+            )
+        ),
+        "reward_assist_enable": bool(
+            _script_option(
+                script_config,
+                "M7AReceiveRewards",
+                "Support",
+                True,
+            )
+        ),
+        "reward_quest_enable": bool(
+            _script_option(
+                script_config,
+                "M7AReceiveRewards",
+                "DailyTrainingReward",
+                True,
+            )
+        ),
+        "reward_srpass_enable": bool(
+            _script_option(
+                script_config,
+                "M7AReceiveRewards",
+                "NamelessHonor",
+                True,
+            )
+        ),
+        "reward_redemption_code_enable": bool(
+            _script_option(
+                script_config,
+                "M7AReceiveRewards",
+                "RedeemCode",
+                True,
+            )
+        )
+        and bool(redeem_codes_enabled),
+        "reward_achievement_enable": bool(
+            _script_option(
+                script_config,
+                "M7AReceiveRewards",
+                "Achievement",
+                False,
+            )
+        ),
+        "reward_message_enable": bool(
+            _script_option(
+                script_config,
+                "M7AReceiveRewards",
+                "Messages",
+                False,
+            )
+        ),
+    }
     return {
         "power_enable": False,
         "echo_of_war_enable": False,
         "build_target_enable": False,
         "cloud_game_enable": False,
-        "daily_enable": True,
-        "daily_material_enable": True,
-        "daily_himeko_try_enable": False,
-        "daily_memory_one_enable": False,
-        "activity_enable": True,
-        "activity_dailycheckin_enable": True,
+        "daily_enable": run_daily_training,
+        "daily_material_enable": run_daily_training
+        and bool(
+            _script_option(
+                script_config,
+                "M7AReceiveRewards",
+                "UseSynthesis",
+                True,
+            )
+        ),
+        "daily_himeko_try_enable": run_daily_training
+        and bool(
+            _script_option(
+                script_config,
+                "M7AReceiveRewards",
+                "UseHimekoTrial",
+                False,
+            )
+        ),
+        "daily_memory_one_enable": run_daily_training
+        and bool(
+            _script_option(
+                script_config,
+                "M7AReceiveRewards",
+                "UseMemoryOne",
+                False,
+            )
+        ),
+        "activity_enable": daily_check_in,
+        "activity_dailycheckin_enable": daily_check_in,
         "activity_gardenofplenty_enable": False,
         "activity_realmofthestrange_enable": False,
         "activity_planarfissure_enable": False,
         "activity_journey_highlights_notification_enable": False,
-        "reward_enable": True,
-        "reward_dispatch_enable": True,
-        "reward_mail_enable": True,
-        "reward_assist_enable": True,
-        "reward_quest_enable": True,
-        "reward_srpass_enable": True,
-        "reward_redemption_code_enable": True,
-        "reward_achievement_enable": False,
-        "reward_message_enable": False,
+        "reward_enable": any(rewards.values()),
+        **rewards,
     }
 
 
@@ -360,16 +589,40 @@ def build_divergent_universe_patch(
         if low_perf_value is None
         else bool(low_perf_value)
     )
+    mode = str(
+        _script_option(
+            script_config,
+            "M7ADivergentUniverse",
+            "Mode",
+            M7A_WEEKLY_DIVERGENT_TYPE,
+        )
+    )
+    level = int(
+        _script_option(
+            script_config,
+            "M7ADivergentUniverse",
+            "Level",
+            M7A_WEEKLY_DIVERGENT_LEVEL,
+        )
+    )
+    bonus_enabled = bool(
+        _script_option(
+            script_config,
+            "M7ADivergentUniverse",
+            "BonusEnabled",
+            M7A_WEEKLY_DIVERGENT_BONUS_ENABLE,
+        )
+    )
 
     patch = {
         "cloud_game_enable": False,
         "weekly_divergent_enable": True,
-        "weekly_divergent_type": M7A_WEEKLY_DIVERGENT_TYPE,
-        "weekly_divergent_level": M7A_WEEKLY_DIVERGENT_LEVEL,
-        "weekly_divergent_bonus_enable": M7A_WEEKLY_DIVERGENT_BONUS_ENABLE,
+        "weekly_divergent_type": mode,
+        "weekly_divergent_level": level,
+        "weekly_divergent_bonus_enable": bonus_enabled,
         "weekly_divergent_stable_mode": low_perf_mode,
     }
-    if M7A_WEEKLY_DIVERGENT_BONUS_ENABLE and ornament_stage_name:
+    if bonus_enabled and ornament_stage_name:
         patch["instance_names"] = {
             M7A_INSTANCE_TYPE_ORNAMENT: ornament_stage_name,
         }
@@ -379,24 +632,72 @@ def build_divergent_universe_patch(
 def build_currency_wars_patch(
     user_config,
     ornament_stage_name: str | None = None,
+    *,
+    script_config=None,
 ) -> dict[str, Any]:
     """构建 M7A 货币战争 patch。"""
     username = str(user_config.get("Info", "Name") or "").strip()
+    mode = str(
+        _script_option(
+            script_config,
+            "M7ACurrencyWars",
+            "Mode",
+            M7A_CURRENCY_WARS_TYPE,
+        )
+    )
+    rank_difficulty = str(
+        _script_option(
+            script_config,
+            "M7ACurrencyWars",
+            "RankDifficulty",
+            M7A_CURRENCY_WARS_RANK_DIFFICULTY,
+        )
+    )
+    strategy = str(
+        _script_option(
+            script_config,
+            "M7ACurrencyWars",
+            "Strategy",
+            M7A_CURRENCY_WARS_STRATEGY,
+        )
+    )
+    restart_on_special_tags = bool(
+        _script_option(
+            script_config,
+            "M7ACurrencyWars",
+            "RestartOnSpecialTags",
+            M7A_CURRENCY_WARS_STRATEGY_RESTART_ON_SPECIAL_TAGS,
+        )
+    )
+    fast_mode = bool(
+        _script_option(
+            script_config,
+            "M7ACurrencyWars",
+            "FastMode",
+            M7A_CURRENCY_WARS_FAST_MODE,
+        )
+    )
+    bonus_enabled = bool(
+        _script_option(
+            script_config,
+            "M7ACurrencyWars",
+            "BonusEnabled",
+            M7A_CURRENCY_WARS_BONUS_ENABLE,
+        )
+    )
 
     patch = {
         "cloud_game_enable": False,
         "currencywars_enable": True,
-        "currencywars_type": M7A_CURRENCY_WARS_TYPE,
-        "currencywars_rank_difficulty": M7A_CURRENCY_WARS_RANK_DIFFICULTY,
-        "currencywars_strategy": M7A_CURRENCY_WARS_STRATEGY,
-        "currencywars_strategy_restart_on_special_tags": (
-            M7A_CURRENCY_WARS_STRATEGY_RESTART_ON_SPECIAL_TAGS
-        ),
-        "currencywars_fast_mode": M7A_CURRENCY_WARS_FAST_MODE,
+        "currencywars_type": mode,
+        "currencywars_rank_difficulty": rank_difficulty,
+        "currencywars_strategy": strategy,
+        "currencywars_strategy_restart_on_special_tags": restart_on_special_tags,
+        "currencywars_fast_mode": fast_mode,
         "currencywars_remembrance_trailblazer_name": username,
-        "currencywars_bonus_enable": M7A_CURRENCY_WARS_BONUS_ENABLE,
+        "currencywars_bonus_enable": bonus_enabled,
     }
-    if M7A_CURRENCY_WARS_BONUS_ENABLE and ornament_stage_name:
+    if bonus_enabled and ornament_stage_name:
         patch["instance_names"] = {
             M7A_INSTANCE_TYPE_ORNAMENT: ornament_stage_name,
         }

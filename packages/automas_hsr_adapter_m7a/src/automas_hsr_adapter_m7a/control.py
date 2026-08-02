@@ -41,13 +41,29 @@ from automas_script_hsr.runtime.stage_runtime import (
 logger = get_logger("HSR M7A 控制")
 
 
-def _read_cultivation_target(script_config: Any) -> dict | None:
+def _read_cultivation_target(
+    script_config: Any,
+    managed_options: dict[str, Any] | None = None,
+) -> dict | None:
     """从 script_config 提取 CultivationTarget 段，返回原始字段字典。
 
     与 ``script_config.get("M7A", "Path")`` 风格一致：缺省段返回 None，
     其余字段保留原始值（可能为 None），由 ``build_m7a_daily_patch`` 负责
     默认值填充与边界校验（fail closed）。
     """
+
+    options = managed_options or {}
+    if "build_target_enable" in options:
+        return {
+            "Enabled": bool(options["build_target_enable"]),
+            "M7ARecognitionScheme": options.get("build_target_scheme"),
+            "M7AOrnamentWeeklyCount": options.get(
+                "build_target_ornament_weekly_count"
+            ),
+            "M7AUseUserStageWhenOnlyRelics": options.get(
+                "build_target_use_user_instance_when_only_erosion_and_ornament"
+            ),
+        }
 
     enabled = script_config.get("CultivationTarget", "Enabled")
     if enabled is None:
@@ -79,6 +95,45 @@ class HSRM7AControl:
         self.script_config = script_config
         self._account_switcher = account_switcher
         self._append_log = append_log
+        self._native_config = self._load_native_config()
+
+    def _load_native_config(self) -> dict[str, Any]:
+        root = Path(str(self.script_config.get("M7A", "Path") or ""))
+        config_path = root / "config.yaml"
+        if not config_path.is_file():
+            return {}
+        data = yaml.safe_load(config_path.read_text(encoding="utf-8-sig")) or {}
+        if not isinstance(data, dict):
+            raise ValueError(f"M7A config.yaml 顶层必须是对象: {config_path}")
+        return data
+
+    def _managed_options(
+        self,
+        user_config: Any,
+        module_key: str,
+    ) -> dict[str, Any]:
+        return m7a.resolve_managed_options(
+            self._native_config,
+            user_config,
+            module_key,
+        )
+
+    @staticmethod
+    def _daily_native_work_enabled(options: dict[str, Any]) -> bool:
+        if bool(options.get("build_target_enable")):
+            return True
+        return bool(options.get("activity_enable")) and any(
+            bool(value)
+            for key, value in options.items()
+            if key.startswith("activity_")
+            and key.endswith("_enable")
+            and key
+            not in {
+                "activity_enable",
+                "activity_dailycheckin_enable",
+                "activity_journey_highlights_notification_enable",
+            }
+        )
 
     async def run_m7a_command(
         self,
@@ -158,6 +213,7 @@ class HSRM7AControl:
         m7a_path: str,
         m7a_runner: M7ARunner,
         daily_eow_enabled: bool,
+        managed_options: dict[str, Any],
     ):
         """执行 M7A Daily 模块。"""
 
@@ -169,9 +225,19 @@ class HSRM7AControl:
             daily_eow_enabled=daily_eow_enabled,
             main_stage=main_stage,
             eow_name=resolve_m7a_eow_stage(user_cfg),
-            cultivation_target=_read_cultivation_target(self.script_config),
+            cultivation_target=_read_cultivation_target(
+                self.script_config,
+                managed_options,
+            ),
         )
-        self.write_m7a_patch(m7a_config_path, daily_patch)
+        daily_patch.update(managed_options)
+        daily_patch["cloud_game_enable"] = False
+        self.write_m7a_patch(
+            m7a_config_path,
+            daily_patch,
+            whitelist=m7a.M7A_DAILY_PATCH_WHITELIST
+            | frozenset(managed_options),
+        )
         if not module.m7a_tasks:
             raise RuntimeError(f"M7A {module.key} 未声明上游命令")
         last_result: M7ACommandResult | None = None
@@ -251,18 +317,29 @@ class HSRM7AControl:
         m7a_path: str,
         m7a_runner: M7ARunner,
         daily_eow_enabled: bool,
+        redeem_codes_enabled: bool = True,
     ) -> HSRNativeRunPlan | None:
         """创建一个 M7A 模块队列项。"""
 
+        managed_options = self._managed_options(user_cfg, module.key)
+
         if module.key == "Daily":
             daily_main_stage = resolve_m7a_main_stage(user_cfg)
+            cultivation_target = _read_cultivation_target(
+                self.script_config,
+                managed_options,
+            )
             cultivation_enabled = bool(
-                self.script_config.get("CultivationTarget", "Enabled")
+                cultivation_target and cultivation_target.get("Enabled")
+            )
+            native_activity_enabled = self._daily_native_work_enabled(
+                managed_options
             )
             if (
                 daily_main_stage is None
                 and not daily_eow_enabled
                 and not cultivation_enabled
+                and not native_activity_enabled
             ):
                 self._append_log(f"用户「{user_name}」体力模块无可执行副本，跳过")
                 return None
@@ -284,50 +361,100 @@ class HSRM7AControl:
                     m7a_runner=m7a_runner,
                     daily_eow_enabled=daily_eow_enabled,
                     timeout_seconds=timeout_seconds,
+                    managed_options=managed_options,
                 )
 
             return HSRNativeRunPlan(run=run_m7a_daily)
 
         if module.key == "ReceiveRewards":
+            patch = m7a.build_receive_rewards_patch(
+                user_cfg,
+                script_config=self.script_config,
+                redeem_codes_enabled=redeem_codes_enabled,
+            )
+            patch.update(managed_options)
+            patch.update({
+                "power_enable": False,
+                "echo_of_war_enable": False,
+                "build_target_enable": False,
+                "cloud_game_enable": False,
+            })
+            patch["reward_redemption_code_enable"] = bool(
+                patch.get("reward_redemption_code_enable")
+            ) and bool(redeem_codes_enabled)
+            patch["daily_enable"] = any(
+                bool(patch.get(key))
+                for key in (
+                    "daily_material_enable",
+                    "daily_himeko_try_enable",
+                    "daily_memory_one_enable",
+                )
+            )
+            patch["reward_enable"] = any(
+                bool(value)
+                for key, value in patch.items()
+                if key.startswith("reward_") and key != "reward_enable"
+            )
             return self.create_patched_item(
                 user_name=user_name,
                 module=module,
                 timeout_seconds=timeout_seconds,
                 m7a_path=m7a_path,
                 m7a_runner=m7a_runner,
-                patch=m7a.build_receive_rewards_patch(user_cfg),
-                whitelist=m7a.M7A_RECEIVE_REWARDS_PATCH_WHITELIST,
+                patch=patch,
+                whitelist=m7a.M7A_RECEIVE_REWARDS_PATCH_WHITELIST
+                | frozenset(managed_options),
                 commands=list(module.m7a_tasks),
             )
 
         if module.key == "DivergentUniverse":
+            patch = m7a.build_divergent_universe_patch(
+                self.script_config,
+                user_cfg,
+                ornament_stage_name=resolve_m7a_ornament_stage(user_cfg),
+            )
+            patch.update(managed_options)
+            patch.update({
+                "cloud_game_enable": False,
+                "weekly_divergent_enable": True,
+                "currencywars_enable": False,
+            })
             return self.create_patched_item(
                 user_name=user_name,
                 module=module,
                 timeout_seconds=timeout_seconds,
                 m7a_path=m7a_path,
                 m7a_runner=m7a_runner,
-                patch=m7a.build_divergent_universe_patch(
-                    self.script_config,
-                    user_cfg,
-                    ornament_stage_name=resolve_m7a_ornament_stage(user_cfg),
-                ),
-                whitelist=m7a.M7A_COSMIC_STRIFE_PATCH_WHITELIST,
+                patch=patch,
+                whitelist=m7a.M7A_COSMIC_STRIFE_PATCH_WHITELIST
+                | frozenset(managed_options),
                 commands=list(module.m7a_tasks),
             )
 
         if module.key == "CurrencyWars":
+            patch = m7a.build_currency_wars_patch(
+                user_cfg,
+                ornament_stage_name=resolve_m7a_ornament_stage(user_cfg),
+                script_config=self.script_config,
+            )
+            patch.update(managed_options)
+            patch.update({
+                "cloud_game_enable": False,
+                "weekly_divergent_enable": False,
+                "currencywars_enable": True,
+                "currencywars_remembrance_trailblazer_name": str(
+                    user_cfg.get("Info", "Name") or ""
+                ).strip(),
+            })
             return self.create_patched_item(
                 user_name=user_name,
                 module=module,
                 timeout_seconds=timeout_seconds,
                 m7a_path=m7a_path,
                 m7a_runner=m7a_runner,
-                patch=m7a.build_currency_wars_patch(
-                    user_cfg,
-                    ornament_stage_name=resolve_m7a_ornament_stage(user_cfg),
-                ),
-                whitelist=m7a.M7A_COSMIC_STRIFE_PATCH_WHITELIST,
+                patch=patch,
+                whitelist=m7a.M7A_COSMIC_STRIFE_PATCH_WHITELIST
+                | frozenset(managed_options),
                 commands=list(module.m7a_tasks),
             )
 

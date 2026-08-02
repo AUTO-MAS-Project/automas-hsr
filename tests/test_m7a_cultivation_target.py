@@ -948,6 +948,95 @@ class NonDailyModuleIsolationTests(unittest.TestCase):
         )
 
 
+class ManagedTaskDetailPatchTests(unittest.TestCase):
+    """M7A 托管模块使用脚本级详细配置。"""
+
+    def test_receive_rewards_uses_individual_switches(self) -> None:
+        script_config = _ScriptConfig(
+            {
+                "M7AReceiveRewards": {
+                    "RunDailyTraining": False,
+                    "DailyCheckIn": False,
+                    "Dispatch": True,
+                    "Mail": False,
+                    "Support": False,
+                    "DailyTrainingReward": False,
+                    "NamelessHonor": False,
+                    "RedeemCode": False,
+                    "Achievement": True,
+                    "Messages": False,
+                }
+            }
+        )
+        patch = m7a.build_receive_rewards_patch(script_config=script_config)
+
+        self.assertFalse(patch["daily_enable"])
+        self.assertFalse(patch["activity_enable"])
+        self.assertTrue(patch["reward_enable"])
+        self.assertTrue(patch["reward_dispatch_enable"])
+        self.assertFalse(patch["reward_mail_enable"])
+        self.assertFalse(patch["reward_redemption_code_enable"])
+        self.assertTrue(patch["reward_achievement_enable"])
+
+    def test_receive_rewards_can_skip_only_redeem_codes(self) -> None:
+        patch = m7a.build_receive_rewards_patch(redeem_codes_enabled=False)
+
+        self.assertFalse(patch["reward_redemption_code_enable"])
+        self.assertTrue(patch["reward_dispatch_enable"])
+        self.assertTrue(patch["reward_mail_enable"])
+        self.assertTrue(patch["reward_enable"])
+
+    def test_divergent_universe_uses_detail_options(self) -> None:
+        script_config = _ScriptConfig(
+            {
+                "M7A": {"LowPerformanceMode": True},
+                "M7ADivergentUniverse": {
+                    "Mode": "normal",
+                    "Level": 6,
+                    "BonusEnabled": False,
+                },
+            }
+        )
+        patch = m7a.build_divergent_universe_patch(
+            script_config,
+            _EmptyStageUserConfig(),
+            ornament_stage_name="饰品副本",
+        )
+
+        self.assertEqual(patch["weekly_divergent_type"], "normal")
+        self.assertEqual(patch["weekly_divergent_level"], 6)
+        self.assertFalse(patch["weekly_divergent_bonus_enable"])
+        self.assertTrue(patch["weekly_divergent_stable_mode"])
+        self.assertNotIn("instance_names", patch)
+
+    def test_currency_wars_uses_detail_options(self) -> None:
+        script_config = _ScriptConfig(
+            {
+                "M7ACurrencyWars": {
+                    "Mode": "overclock",
+                    "RankDifficulty": "highest",
+                    "Strategy": "seele",
+                    "RestartOnSpecialTags": False,
+                    "FastMode": True,
+                    "BonusEnabled": False,
+                }
+            }
+        )
+        patch = m7a.build_currency_wars_patch(
+            _ScriptConfig({"Info": {"Name": "test"}}),
+            ornament_stage_name="饰品副本",
+            script_config=script_config,
+        )
+
+        self.assertEqual(patch["currencywars_type"], "overclock")
+        self.assertEqual(patch["currencywars_rank_difficulty"], "highest")
+        self.assertEqual(patch["currencywars_strategy"], "seele")
+        self.assertFalse(patch["currencywars_strategy_restart_on_special_tags"])
+        self.assertTrue(patch["currencywars_fast_mode"])
+        self.assertFalse(patch["currencywars_bonus_enable"])
+        self.assertNotIn("instance_names", patch)
+
+
 # ---------------------------------------------------------------------------
 # create_module_item: Daily 分支跳过逻辑
 # ---------------------------------------------------------------------------

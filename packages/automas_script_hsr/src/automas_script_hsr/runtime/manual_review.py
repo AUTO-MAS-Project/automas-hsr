@@ -19,14 +19,13 @@
 #   Contact: DLmaster_361@163.com
 
 
-import asyncio
 import uuid
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app.core import Broadcast, Config
+from app.core import Config
 from app.models.task import LogRecord, ScriptItem, TaskExecuteBase, UserItem
 from app.utils import get_logger
 from app.utils.constants import UTC8
@@ -68,7 +67,6 @@ class HSRManualReviewTask(TaskExecuteBase):
             runtime=self.runtime,
             append_log=self._append_log,
         )
-        self.message_queue: asyncio.Queue[dict] | None = None
         self._current_user_log: LogRecord | None = None
         self._sra_session: Any | None = None
         self.check_result: str = "-"
@@ -131,9 +129,6 @@ class HSRManualReviewTask(TaskExecuteBase):
         return check_user_credentials(self.cur_user_config, self.cur_user_item.name)
 
     async def prepare(self) -> None:
-        self.message_queue = asyncio.Queue()
-        await Broadcast.subscribe(self.message_queue)
-
         if self.runtime.registry is None:
             raise RuntimeError("hsr.registry.v1 当前不可用")
         group = self.runtime.registry.get_group("SRA")
@@ -175,55 +170,29 @@ class HSRManualReviewTask(TaskExecuteBase):
             self.runtime.registry.release_session("SRA", session)
         return ""
 
-    async def _unsubscribe_broadcast(self) -> None:
-        """释放人工排查消息订阅，避免旧队列持续接收广播。"""
-
-        if self.message_queue is None:
-            return
-
-        queue = self.message_queue
-        self.message_queue = None
-        try:
-            await Broadcast.unsubscribe(queue)
-        except KeyError:
-            logger.warning("HSR 人工排查消息队列已取消订阅，跳过重复清理")
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"HSR 人工排查消息队列取消订阅失败：{e}")
-
     async def _ask_question(self, message: str) -> bool:
-        message_id = str(uuid.uuid4())
-        await Config.send_websocket_message(
-            id=self.task_info.task_id,
-            type="Message",
-            data={
-                "message_id": message_id,
-                "type": "Question",
-                "title": "操作提示",
-                "message": message,
-                "options": ["是", "否"],
-            },
+        """通过宿主稳定的 Dialogs 请求-响应服务等待人工确认。"""
+
+        from app.core.ws import Dialogs
+
+        return await Dialogs.ask(
+            title="操作提示",
+            message=message,
+            options=["是", "否"],
+            task_id=self.task_info.task_id,
         )
-        result = await self._wait_for_user_response(message_id)
-        return bool(result.get("data", {}).get("choice", False))
 
-    async def _wait_for_user_response(self, message_id: str) -> dict:
-        """等待客户端人工确认。"""
+    async def _send_error_notice(self, message: str) -> None:
+        """通过当前宿主的任务通知协议发送错误提示。"""
 
-        if self.message_queue is None:
-            raise RuntimeError("人工排查消息队列未初始化")
+        from app.core.ws import Publisher, protocol
+        from app.models.schema import WSTaskNoticeData
 
-        logger.info(f"等待客户端回应消息: {message_id}")
-        while True:
-            message = await self.message_queue.get()
-            try:
-                if (
-                    message.get("id") == message_id
-                    and message.get("type") == "Response"
-                ):
-                    logger.success(f"收到客户端回应消息: {message_id}")
-                    return message
-            finally:
-                self.message_queue.task_done()
+        await Publisher.send(
+            id=self.task_info.task_id,
+            type=protocol.TASK_NOTICE,
+            data=WSTaskNoticeData(level="error", message=message),
+        )
 
     async def main_task(self) -> None:
         """执行当前用户的 HSR 人工排查流程。"""
@@ -231,15 +200,9 @@ class HSRManualReviewTask(TaskExecuteBase):
         self.check_result = await self.check()
         if self.check_result != "Pass":
             self.cur_user_item.status = "异常"
-            await Config.send_websocket_message(
-                id=self.task_info.task_id,
-                type="Info",
-                data={
-                    "Error": (
-                        f"用户 {self.cur_user_item.name} 检查未通过: "
-                        f"{self.check_result}"
-                    )
-                },
+            await self._send_error_notice(
+                f"用户 {self.cur_user_item.name} 检查未通过: "
+                f"{self.check_result}"
             )
             return
 
@@ -308,7 +271,6 @@ class HSRManualReviewTask(TaskExecuteBase):
                 self._finish_user_log("HSR 人工排查未通过", "异常")
         finally:
             cleanup_error = await self._close_sra_session()
-            await self._unsubscribe_broadcast()
         if cleanup_error:
             raise RuntimeError(f"HSR 人工排查 SRA 会话清理失败: {cleanup_error}")
         return result
@@ -327,15 +289,10 @@ class HSRManualReviewTask(TaskExecuteBase):
             logger.warning(f"HSR 人工排查异常状态写回失败：{write_error}")
 
         try:
-            await Config.send_websocket_message(
-                id=self.task_info.task_id,
-                type="Info",
-                data={
-                    "Error": f"HSR 用户「{self.cur_user_item.name}」人工排查异常：{e}"
-                },
+            await self._send_error_notice(
+                f"HSR 用户「{self.cur_user_item.name}」人工排查异常：{e}"
             )
         except Exception as notify_error:  # noqa: BLE001
             logger.warning(f"发送 HSR 人工排查异常提示失败：{notify_error}")
         finally:
             await self._close_sra_session()
-            await self._unsubscribe_broadcast()

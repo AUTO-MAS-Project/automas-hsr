@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from inspect import isawaitable
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from app.utils import ProcessManager, decode_bytes, get_logger
 
@@ -61,6 +61,123 @@ SRA_CURRENCY_WARS_STRATEGY_INDEX = 0
 SRA_CURRENCY_WARS_RUNTIMES = 1
 SRA_CURRENCY_WARS_STRATEGY_KEYWORDS = ("阿格莱雅", "aglaea")
 SRA_CACHE_NO_NOTIFY_KEY = "NoNotifyForShortcut"
+
+
+def _script_option(script_config, group: str, key: str, default):
+    """读取一项脚本级 SRA 任务配置，并兼容尚未持久化新字段的旧配置。"""
+
+    value = script_config.get(group, key)
+    return default if value is None else value
+
+
+def _user_managed_options(user_config: Any, module_key: str) -> dict[str, Any]:
+    raw = user_config.get("Managed", "Options")
+    if not isinstance(raw, dict):
+        return {}
+    engine = raw.get("SRA")
+    if not isinstance(engine, dict):
+        return {}
+    module = engine.get(module_key)
+    return dict(module) if isinstance(module, dict) else {}
+
+
+def _selected_sra_native_config(script_config: Any) -> dict[str, Any]:
+    config_root = get_sra_app_data_dir() / "configs"
+    selected = str(script_config.get("SRA", "Config") or "").strip()
+    candidates = sorted(config_root.glob("*.json"), key=lambda item: item.name.casefold())
+    if selected:
+        name = selected if selected.lower().endswith(".json") else f"{selected}.json"
+        path = config_root / name
+    elif candidates:
+        path = candidates[0]
+    else:
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _native_managed_options(
+    module_key: str,
+    script_config: Any,
+) -> tuple[dict[str, Any], str]:
+    payload = _selected_sra_native_config(script_config)
+    if module_key == "Daily":
+        section_name = "trailblazePower"
+        predicate = lambda key: key not in {"enabled", "tasklist"}
+    elif module_key == "ReceiveRewards":
+        section_name = "receiveRewards"
+        predicate = lambda key: key != "enabled"
+    else:
+        section_name = "cosmicStrife"
+        if module_key == "DivergentUniverse":
+            predicate = lambda key: (
+                key == "pointRewards.enabled"
+                or key.startswith("divergentUniverse.")
+            ) and key != "divergentUniverse.enabled"
+        else:
+            predicate = lambda key: key.startswith("currencyWars.") and key != "currencyWars.enabled"
+
+    section = payload.get(section_name)
+    if not isinstance(section, dict):
+        return {}, section_name
+    options = {str(key): value for key, value in section.items() if predicate(str(key))}
+    if module_key == "ReceiveRewards":
+        rewards = options.pop("rewards", None)
+        if isinstance(rewards, list):
+            options.update({f"rewards.{index}": value for index, value in enumerate(rewards)})
+    return options, section_name
+
+
+def _same_value_kind(value: Any, reference: Any) -> bool:
+    if isinstance(reference, bool):
+        return isinstance(value, bool)
+    if isinstance(reference, int):
+        return isinstance(value, int) and not isinstance(value, bool)
+    if isinstance(reference, float):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(reference, list):
+        return isinstance(value, list)
+    if isinstance(reference, dict):
+        return isinstance(value, dict)
+    return isinstance(value, str) if isinstance(reference, str) else True
+
+
+def _apply_managed_options(
+    config: dict[str, Any],
+    module_key: str,
+    script_config: Any,
+    user_config: Any,
+) -> None:
+    native, section_name = _native_managed_options(module_key, script_config)
+    overrides = _user_managed_options(user_config, module_key)
+    unknown = sorted(set(overrides).difference(native))
+    if unknown:
+        raise ValueError(
+            f"SRA {module_key} 包含当前原生配置不支持的字段：{'、'.join(unknown)}"
+        )
+    effective = dict(native)
+    for key, value in overrides.items():
+        if not _same_value_kind(value, native[key]):
+            raise ValueError(f"SRA {module_key}.{key} 的值类型与原生配置不一致")
+        effective[key] = value
+
+    section = config.get(section_name)
+    if not isinstance(section, dict):
+        raise ValueError(f"SRA 临时配置缺少 {section_name} 对象")
+    for key, value in effective.items():
+        if key.startswith("rewards."):
+            index = int(key.split(".", 1)[1])
+            rewards = section.setdefault("rewards", [])
+            if not isinstance(rewards, list):
+                raise ValueError("SRA receiveRewards.rewards 必须是数组")
+            while len(rewards) <= index:
+                rewards.append(False)
+            rewards[index] = value
+        else:
+            section[key] = value
 
 
 def write_sra_temp_config(
@@ -167,6 +284,7 @@ def build_sra_module_config(
     user_config,
     name: str = "",
     daily_eow_enabled: bool = False,
+    redeem_codes_enabled: bool = True,
 ) -> dict:
     """构造只启用一个目标模块的 SRA TasksConfig。"""
 
@@ -215,35 +333,119 @@ def build_sra_module_config(
     elif module.key == "ReceiveRewards":
         # 不接管 SRA 自己维护的兑换码内容，只打开领取开关。
         config["receiveRewards"]["rewards"] = [
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
+            bool(
+                _script_option(
+                    script_config,
+                    "SRAReceiveRewards",
+                    "TrailblazerProfile",
+                    True,
+                )
+            ),
+            bool(
+                _script_option(
+                    script_config,
+                    "SRAReceiveRewards",
+                    "Assignments",
+                    True,
+                )
+            ),
+            bool(
+                _script_option(
+                    script_config,
+                    "SRAReceiveRewards",
+                    "Mail",
+                    True,
+                )
+            ),
+            bool(
+                _script_option(
+                    script_config,
+                    "SRAReceiveRewards",
+                    "DailyTraining",
+                    True,
+                )
+            ),
+            bool(
+                _script_option(
+                    script_config,
+                    "SRAReceiveRewards",
+                    "NamelessHonor",
+                    True,
+                )
+            ),
+            bool(
+                _script_option(
+                    script_config,
+                    "SRAReceiveRewards",
+                    "GiftOfOdyssey",
+                    True,
+                )
+            ),
+            bool(
+                _script_option(
+                    script_config,
+                    "SRAReceiveRewards",
+                    "RedeemCode",
+                    True,
+                )
+            ),
         ]
 
     elif module.key == "DivergentUniverse":
         config["cosmicStrife"]["divergentUniverse.enabled"] = True
         config["cosmicStrife"]["divergentUniverse.mode"] = SRA_DIVERGENT_UNIVERSE_MODE
-        config["cosmicStrife"]["divergentUniverse.runtimes"] = (
-            SRA_DIVERGENT_UNIVERSE_RUNTIMES
+        config["cosmicStrife"]["divergentUniverse.runtimes"] = int(
+            _script_option(
+                script_config,
+                "SRADivergentUniverse",
+                "RunTimes",
+                SRA_DIVERGENT_UNIVERSE_RUNTIMES,
+            )
         )
-        config["cosmicStrife"]["divergentUniverse.useTechnique"] = (
-            SRA_DIVERGENT_UNIVERSE_USE_TECHNIQUE
+        config["cosmicStrife"]["divergentUniverse.useTechnique"] = bool(
+            _script_option(
+                script_config,
+                "SRADivergentUniverse",
+                "UseTechnique",
+                SRA_DIVERGENT_UNIVERSE_USE_TECHNIQUE,
+            )
         )
-        config["cosmicStrife"]["pointRewards.enabled"] = (
-            SRA_DIVERGENT_UNIVERSE_POINT_REWARDS
+        config["cosmicStrife"]["pointRewards.enabled"] = bool(
+            _script_option(
+                script_config,
+                "SRADivergentUniverse",
+                "PointRewards",
+                SRA_DIVERGENT_UNIVERSE_POINT_REWARDS,
+            )
         )
 
     elif module.key == "CurrencyWars":
         username = str(user_config.get("Info", "Name") or "").strip()
         config["cosmicStrife"]["currencyWars.enabled"] = True
-        config["cosmicStrife"]["currencyWars.mode"] = SRA_CURRENCY_WARS_MODE
-        config["cosmicStrife"]["currencyWars.difficulty"] = (
-            SRA_CURRENCY_WARS_DIFFICULTY
+        mode = str(
+            _script_option(
+                script_config,
+                "SRACurrencyWars",
+                "Mode",
+                "normal",
+            )
         )
+        difficulty = str(
+            _script_option(
+                script_config,
+                "SRACurrencyWars",
+                "Difficulty",
+                "lowest",
+            )
+        )
+        config["cosmicStrife"]["currencyWars.mode"] = {
+            "normal": 0,
+            "overclock": 1,
+        }.get(mode, SRA_CURRENCY_WARS_MODE)
+        config["cosmicStrife"]["currencyWars.difficulty"] = {
+            "lowest": 0,
+            "highest": 1,
+        }.get(difficulty, SRA_CURRENCY_WARS_DIFFICULTY)
         config["cosmicStrife"]["currencyWars.policy"] = 0
         config["cosmicStrife"]["currencyWars.strategy"] = (
             _resolve_sra_currency_wars_strategy(script_config)
@@ -251,8 +453,50 @@ def build_sra_module_config(
         config["cosmicStrife"]["currencyWars.strategyIndex"] = (
             SRA_CURRENCY_WARS_STRATEGY_INDEX
         )
-        config["cosmicStrife"]["currencyWars.runtimes"] = SRA_CURRENCY_WARS_RUNTIMES
+        config["cosmicStrife"]["currencyWars.runtimes"] = int(
+            _script_option(
+                script_config,
+                "SRACurrencyWars",
+                "RunTimes",
+                SRA_CURRENCY_WARS_RUNTIMES,
+            )
+        )
         config["cosmicStrife"]["currencyWars.username"] = username
+
+    _apply_managed_options(
+        config,
+        module.key,
+        script_config,
+        user_config,
+    )
+    if module.key == "Daily":
+        trailblaze = config["trailblazePower"]
+        trailblaze["enabled"] = True
+        if bool(trailblaze.get("useBuildTarget")):
+            trailblaze["tasklist"] = []
+        else:
+            trailblaze["tasklist"] = _build_sra_trailblaze_tasklist(
+                user_config,
+                eow_enabled=daily_eow_enabled,
+            )
+    elif module.key == "ReceiveRewards":
+        config["receiveRewards"]["enabled"] = True
+        rewards = config["receiveRewards"].setdefault("rewards", [])
+        if not isinstance(rewards, list):
+            raise ValueError("SRA receiveRewards.rewards 必须是数组")
+        while len(rewards) <= 6:
+            rewards.append(False)
+        rewards[6] = bool(rewards[6]) and bool(redeem_codes_enabled)
+        if not rewards[6]:
+            config["receiveRewards"]["redeemCodes"] = ""
+    elif module.key == "DivergentUniverse":
+        config["cosmicStrife"]["enabled"] = True
+        config["cosmicStrife"]["divergentUniverse.enabled"] = True
+        config["cosmicStrife"]["currencyWars.enabled"] = False
+    elif module.key == "CurrencyWars":
+        config["cosmicStrife"]["enabled"] = True
+        config["cosmicStrife"]["divergentUniverse.enabled"] = False
+        config["cosmicStrife"]["currencyWars.enabled"] = True
 
     return config
 
@@ -355,11 +599,59 @@ async def run_sra_single_task(
     """通过 SRA inline 模式运行单个任务并退出。"""
 
     command_text = f'single {task_class} --config "{config_path}"'
+    return await _run_sra_inline_command(
+        sra_exe_path=sra_exe_path,
+        command_text=command_text,
+        result_name=task_class,
+        config_path=config_path,
+        timeout=timeout,
+        process_registry=process_registry,
+        log_callback=log_callback,
+        output_line_callback=output_line_callback,
+        module_key=module_key,
+    )
+
+
+async def run_sra_config(
+    sra_exe_path: Path,
+    config_path: Path,
+    timeout: int = 7200,
+    process_registry: SRAProcessRegistry | None = None,
+    log_callback: Callable[[str], None] | None = None,
+) -> SRACommandResult:
+    """运行一个 SRA 原生配置中勾选的完整任务计划。"""
+
+    return await _run_sra_inline_command(
+        sra_exe_path=sra_exe_path,
+        command_text=f'run "{config_path}"',
+        result_name="run",
+        config_path=config_path,
+        timeout=timeout,
+        process_registry=process_registry,
+        log_callback=log_callback,
+        module_key="DirectControl",
+    )
+
+
+async def _run_sra_inline_command(
+    *,
+    sra_exe_path: Path,
+    command_text: str,
+    result_name: str,
+    config_path: Path,
+    timeout: int,
+    process_registry: SRAProcessRegistry | None,
+    log_callback: Callable[[str], None] | None,
+    output_line_callback: Callable[[str], Awaitable[None] | None] | None = None,
+    module_key: str = "",
+) -> SRACommandResult:
+    """执行一条 SRA inline 命令并规范化结果。"""
+
     started_at = datetime.now(timezone.utc)
 
     if not sra_exe_path.exists():
         return SRACommandResult(
-            task_class=task_class,
+            task_class=result_name,
             config_path=str(config_path),
             module_key=module_key,
             success=False,
@@ -386,7 +678,7 @@ async def run_sra_single_task(
         success = proc.returncode == 0 and not has_failure_output(stdout, stderr)
 
         return SRACommandResult(
-            task_class=task_class,
+            task_class=result_name,
             config_path=str(config_path),
             module_key=module_key,
             success=success,
@@ -401,7 +693,7 @@ async def run_sra_single_task(
         if process_registry is not None:
             await process_registry.terminate_current_process()
         return SRACommandResult(
-            task_class=task_class,
+            task_class=result_name,
             config_path=str(config_path),
             module_key=module_key,
             success=False,
@@ -411,15 +703,15 @@ async def run_sra_single_task(
         )
 
     except asyncio.CancelledError:
-        logger.warning(f"SRA 单任务 {task_class} 收到取消请求，准备终止子进程")
+        logger.warning(f"SRA 命令 {result_name} 收到取消请求，准备终止子进程")
         if process_registry is not None:
             await process_registry.terminate_current_process()
         raise
 
     except Exception as e:
-        logger.exception(f"SRA 单任务 {task_class} 执行失败：{e}")
+        logger.exception(f"SRA 命令 {result_name} 执行失败：{e}")
         return SRACommandResult(
-            task_class=task_class,
+            task_class=result_name,
             config_path=str(config_path),
             module_key=module_key,
             success=False,
@@ -516,9 +808,9 @@ def _native_stage_to_sra_tp_item(
     """把 Stage.ScriptStage / ScriptEchoOfWar 转成 SRA tasklist item。"""
 
     stage_data = (
-        read_native_main_stage(user_config)
+        read_native_main_stage(user_config, "SRA")
         if field == "ScriptStage"
-        else read_native_stage(user_config, field)
+        else read_native_stage(user_config, field, "SRA")
     )
     native = get_sra_native_stage(stage_data)
     if native is None:

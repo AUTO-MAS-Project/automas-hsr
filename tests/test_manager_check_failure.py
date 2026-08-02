@@ -76,6 +76,10 @@ class _StrictModel(BaseModel):
     Enabled: bool = False
 
 
+class _SecretModel(BaseModel):
+    Password: str
+
+
 def _unknown_key_validation_error() -> ValidationError:
     """构造一个与真实回退场景同形状的 ValidationError。"""
 
@@ -84,6 +88,16 @@ def _unknown_key_validation_error() -> ValidationError:
     except ValidationError as exc:
         return exc
     raise AssertionError("extra=forbid 未按预期拒绝未知键")
+
+
+def _secret_validation_error() -> ValidationError:
+    try:
+        _SecretModel.model_validate(
+            {"Password": {"plain_text_secret": "DO_NOT_LEAK_123"}}
+        )
+    except ValidationError as exc:
+        return exc
+    raise AssertionError("非法密码结构未按预期触发 ValidationError")
 
 
 class _ExplodingStore:
@@ -95,6 +109,16 @@ class _ExplodingStore:
 
     async def load_user_collection(self):  # pragma: no cover - 不应到达
         raise AssertionError("load_script_model 已失败，不应继续加载用户配置")
+
+
+class _SecretExplodingStore(_ExplodingStore):
+    async def load_script_model(self):
+        raise _secret_validation_error()
+
+
+class _GenericValueErrorStore(_ExplodingStore):
+    async def load_script_model(self):
+        raise ValueError("generic provider value error")
 
 
 def _make_manager() -> HSRManager:
@@ -126,12 +150,41 @@ class CheckConfigLoadFailureTests(unittest.TestCase):
         self.assertIsInstance(result, str)
         self.assertNotEqual(result, "Pass")
         self.assertIn("HSR 配置加载失败", result)
-        self.assertIn("回退", result)
+        self.assertIn("CultivationTarget", result)
+        self.assertIn("extra_forbidden", result)
+        self.assertNotIn("input_value", result)
 
-    def test_validation_error_is_a_value_error_subclass(self) -> None:
-        """check() 用 except ValueError 兜住 ValidationError 的前提。"""
+    def test_validation_error_does_not_echo_sensitive_input_to_ui_or_log(self) -> None:
+        manager = _make_manager()
 
-        self.assertIsInstance(_unknown_key_validation_error(), ValueError)
+        with (
+            patch.object(
+                manager_mod, "resolve_script_storage", return_value=object()
+            ),
+            patch.object(manager_mod, "ScriptConfigStore", _SecretExplodingStore),
+            patch.object(manager_mod.logger, "error") as log_error,
+        ):
+            result = asyncio.run(manager.check())
+
+        self.assertIn("Password", result)
+        self.assertIn("string_type", result)
+        self.assertNotIn("DO_NOT_LEAK_123", result)
+        self.assertNotIn("plain_text_secret", result)
+        logged = " ".join(str(call) for call in log_error.call_args_list)
+        self.assertNotIn("DO_NOT_LEAK_123", logged)
+        self.assertNotIn("plain_text_secret", logged)
+
+    def test_non_validation_value_error_is_not_misdiagnosed(self) -> None:
+        manager = _make_manager()
+
+        with (
+            patch.object(
+                manager_mod, "resolve_script_storage", return_value=object()
+            ),
+            patch.object(manager_mod, "ScriptConfigStore", _GenericValueErrorStore),
+        ):
+            with self.assertRaisesRegex(ValueError, "generic provider value error"):
+                asyncio.run(manager.check())
 
 
 if __name__ == "__main__":

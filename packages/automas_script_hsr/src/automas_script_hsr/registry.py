@@ -11,6 +11,7 @@ from .contracts import (
     HSRCapabilitySnapshot,
     HSRController,
     HSREngine,
+    HSRNativeControlProvider,
     HSRTaskCatalogProvider,
     HSRUpdateProvider,
 )
@@ -65,6 +66,7 @@ class HSRRegistryService:
         task_catalog: HSRTaskCatalogProvider,
         controller: HSRController,
         update_provider: HSRUpdateProvider | None = None,
+        native_control: HSRNativeControlProvider | None = None,
     ) -> HSRAdapterGroup:
         """原子注册同一引擎的任务目录与控制器。"""
 
@@ -78,6 +80,10 @@ class HSRRegistryService:
             update_provider, HSRUpdateProvider
         ):
             raise TypeError("HSR 更新提供器未实现 HSRUpdateProvider")
+        if native_control is not None and not isinstance(
+            native_control, HSRNativeControlProvider
+        ):
+            raise TypeError("HSR 原生直控提供器未实现 HSRNativeControlProvider")
 
         task_engine = task_catalog.descriptor.engine
         controller_engine = controller.descriptor.engine
@@ -93,6 +99,11 @@ class HSRRegistryService:
                 "HSR 更新提供器与任务目录引擎不一致: "
                 f"{update_provider.descriptor.engine}/{task_engine}"
             )
+        if native_control is not None and native_control.engine != task_engine:
+            raise ValueError(
+                "HSR 原生直控提供器与任务目录引擎不一致: "
+                f"{native_control.engine}/{task_engine}"
+            )
 
         with self._lock:
             existing = self._groups.get(task_engine)
@@ -105,6 +116,7 @@ class HSRRegistryService:
                 task_catalog=task_catalog,
                 controller=controller,
                 update_provider=update_provider,
+                native_control=native_control,
             )
             self._groups[task_engine] = group
             self._changed()
@@ -220,6 +232,21 @@ class HSRRegistryService:
                     "policy": group.update_provider.descriptor.asdict(),
                     "installation": installation,
                 }
+            if group.native_control is not None:
+                adapter_data["native_control"] = (
+                    group.native_control.inspect(script_config).asdict()
+                    if script_config is not None
+                    else {
+                        "engine": engine,
+                        "configurator_ready": None,
+                        "direct_run_ready": None,
+                        "configurator_reason": "",
+                        "direct_run_reason": "",
+                        "launcher_path": "",
+                        "selected_config": "",
+                        "configs": [],
+                    }
+                )
             adapters.append(adapter_data)
 
             for task in group.task_catalog.list_tasks():

@@ -213,6 +213,7 @@ from pydantic import ValidationError
 from automas_script_hsr.schema import (
     HSRConfig,
     HSRCultivationTargetConfig,
+    HSRUserConfig,
 )
 from automas_script_hsr.runtime.autoproxy import HSRAutoProxyTask
 from automas_script_hsr.runtime.tasks import get_assigned_script, get_module
@@ -285,6 +286,12 @@ class CultivationTargetDefaultsTests(unittest.TestCase):
         cfg = HSRConfig()
         self.assertIsInstance(cfg.CultivationTarget, HSRCultivationTargetConfig)
         self.assertFalse(cfg.CultivationTarget.Enabled)
+        self.assertTrue(cfg.Game.RedeemCodesOnlyWhenChanged)
+
+    def test_user_redeem_fingerprints_start_empty(self) -> None:
+        cfg = HSRUserConfig()
+        self.assertEqual(cfg.Data.SRARedeemCodeFingerprint, "")
+        self.assertEqual(cfg.Data.M7ARedeemCodeFingerprint, "")
 
     def test_extra_forbid_still_enforced(self) -> None:
         with self.assertRaises(ValidationError):
@@ -317,6 +324,46 @@ class CultivationTargetBackwardCompatTests(unittest.TestCase):
     def test_empty_config_loads_with_defaults(self) -> None:
         cfg = HSRConfig()
         self.assertFalse(cfg.CultivationTarget.Enabled)
+
+
+class ManagedTaskDetailConfigTests(unittest.TestCase):
+    """旧配置自动补齐任务详细配置，且默认行为与 0.1.7 一致。"""
+
+    def test_old_config_loads_all_engine_task_defaults(self) -> None:
+        cfg = HSRConfig(
+            Info={},
+            SRA={},
+            M7A={},
+            Game={},
+            Run={},
+            TaskMapping={},
+        )
+
+        self.assertTrue(cfg.SRAReceiveRewards.TrailblazerProfile)
+        self.assertTrue(cfg.SRAReceiveRewards.RedeemCode)
+        self.assertEqual(cfg.SRADivergentUniverse.RunTimes, 20)
+        self.assertTrue(cfg.SRADivergentUniverse.PointRewards)
+        self.assertEqual(cfg.SRACurrencyWars.Mode, "normal")
+        self.assertEqual(cfg.SRACurrencyWars.Difficulty, "lowest")
+        self.assertEqual(cfg.SRACurrencyWars.RunTimes, 1)
+
+        self.assertTrue(cfg.M7AReceiveRewards.RunDailyTraining)
+        self.assertTrue(cfg.M7AReceiveRewards.Dispatch)
+        self.assertFalse(cfg.M7AReceiveRewards.Achievement)
+        self.assertEqual(cfg.M7ADivergentUniverse.Mode, "cycle")
+        self.assertEqual(cfg.M7ADivergentUniverse.Level, 5)
+        self.assertTrue(cfg.M7ADivergentUniverse.BonusEnabled)
+        self.assertEqual(cfg.M7ACurrencyWars.Strategy, "aglaea")
+        self.assertTrue(cfg.M7ACurrencyWars.RestartOnSpecialTags)
+        self.assertFalse(cfg.M7ACurrencyWars.FastMode)
+
+    def test_task_detail_numeric_bounds_are_enforced(self) -> None:
+        with self.assertRaises(ValidationError):
+            HSRConfig(SRADivergentUniverse={"RunTimes": 0})
+        with self.assertRaises(ValidationError):
+            HSRConfig(M7ADivergentUniverse={"Level": 7})
+        with self.assertRaises(ValidationError):
+            HSRConfig(SRACurrencyWars={"RunTimes": 1000})
 
 
 class CultivationTargetValidationTests(unittest.TestCase):
@@ -374,6 +421,122 @@ class _EmptyStageUserConfig(_FakeConfig):
                 }
             }
         )
+
+
+class RedeemCodePolicyTests(unittest.TestCase):
+    class _Provider:
+        def __init__(self, fingerprint: str) -> None:
+            self.fingerprint = fingerprint
+
+        def redeem_code_fingerprint(self, *, script_config: Any) -> str:
+            _ = script_config
+            return self.fingerprint
+
+    @staticmethod
+    def _stub(
+        *,
+        fingerprint: str,
+        only_when_changed: bool = True,
+    ) -> _StubAutoProxy:
+        stub = _StubAutoProxy(
+            _FakeConfig(
+                {
+                    "Game": {
+                        "RedeemCodesOnlyWhenChanged": only_when_changed,
+                    }
+                }
+            )
+        )
+        provider = RedeemCodePolicyTests._Provider(fingerprint)
+        stub.runtime = SimpleNamespace(
+            registry=SimpleNamespace(
+                get_group=lambda _engine: SimpleNamespace(task_catalog=provider)
+            )
+        )
+        return stub
+
+    def test_new_user_runs_then_unchanged_user_skips(self) -> None:
+        fingerprint = "a" * 64
+        stub = self._stub(fingerprint=fingerprint)
+
+        enabled, current = HSRAutoProxyTask._resolve_redeem_code_policy(
+            stub,
+            engine="SRA",
+            user_cfg=_FakeConfig({"Data": {}}),
+            user_name="new-user",
+        )
+        self.assertTrue(enabled)
+        self.assertEqual(current, fingerprint)
+
+        enabled, current = HSRAutoProxyTask._resolve_redeem_code_policy(
+            stub,
+            engine="SRA",
+            user_cfg=_FakeConfig(
+                {"Data": {"SRARedeemCodeFingerprint": fingerprint}}
+            ),
+            user_name="existing-user",
+        )
+        self.assertFalse(enabled)
+        self.assertEqual(current, fingerprint)
+
+    def test_success_callback_writes_engine_specific_fingerprint(self) -> None:
+        fingerprint = "b" * 64
+        stub = self._stub(fingerprint=fingerprint)
+        callback = HSRAutoProxyTask._build_module_success_callback(
+            stub,
+            module_key="ReceiveRewards",
+            module_name="日常与奖励",
+            engine="M7A",
+            user_id="uid-1",
+            user_name="user-1",
+            daily_eow_enabled=False,
+            redeem_codes_enabled=True,
+            redeem_code_fingerprint=fingerprint,
+        )
+
+        self.assertIsNotNone(callback)
+        assert callback is not None
+        callback(SimpleNamespace())
+        self.assertEqual(
+            stub.queued_writebacks[0]["fields"],
+            [("Data", "M7ARedeemCodeFingerprint", fingerprint)],
+        )
+
+    def test_disabled_policy_always_runs_without_writeback_fingerprint(self) -> None:
+        stub = self._stub(fingerprint="c" * 64, only_when_changed=False)
+        enabled, current = HSRAutoProxyTask._resolve_redeem_code_policy(
+            stub,
+            engine="M7A",
+            user_cfg=_FakeConfig(
+                {"Data": {"M7ARedeemCodeFingerprint": "c" * 64}}
+            ),
+            user_name="user-1",
+        )
+        self.assertTrue(enabled)
+        self.assertIsNone(current)
+
+    def test_user_switch_off_wins_over_always_run_policy(self) -> None:
+        stub = self._stub(fingerprint="d" * 64, only_when_changed=False)
+        enabled, current = HSRAutoProxyTask._resolve_redeem_code_policy(
+            stub,
+            engine="SRA",
+            user_cfg=_FakeConfig(
+                {
+                    "Managed": {
+                        "Options": {
+                            "SRA": {
+                                "ReceiveRewards": {"rewards.6": False}
+                            }
+                        }
+                    },
+                    "Data": {},
+                }
+            ),
+            user_name="user-1",
+        )
+        self.assertFalse(enabled)
+        self.assertIsNone(current)
+        self.assertIn("已关闭 SRA 兑换码奖励", stub.log_lines[-1])
 
 
 class ResolveDailyRunnablePartsTests(unittest.TestCase):

@@ -119,6 +119,7 @@ class HSRRuntimeState:
     m7a_runner: Any = None
     sra_process_registry: Any = None
     game_process_manager: ProcessManager = field(default_factory=ProcessManager)
+    game_resolution_override: Any = None
     game_launch_checked: bool = False
     game_started_by_mas: bool = False
     game_exe_path: Path | None = None

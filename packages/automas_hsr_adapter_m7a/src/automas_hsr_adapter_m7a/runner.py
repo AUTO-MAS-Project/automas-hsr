@@ -21,6 +21,7 @@
 
 
 import asyncio
+import os
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -299,6 +300,7 @@ class M7ARunner:
                 str(self._m7a_exe),
                 task_name,
                 cwd=self._m7a_dir,
+                env={**os.environ, "MARCH7TH_GUI_STARTED": "true"},
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

@@ -279,6 +279,9 @@ _runner_mod = sys.modules.get("automas_hsr_adapter_sra.runner")
 if _runner_mod is not None and not hasattr(_runner_mod.logger, "debug"):
     from app.utils import get_logger as _get_logger  # noqa: E402
     _runner_mod.logger = _get_logger("HSR SRA 运行器")
+if _runner_mod is not None:
+    # Unit tests must never inherit the developer machine's real SRA config.
+    _runner_mod.get_sra_app_data_dir = lambda: Path(_TEMP_DIR) / "empty-sra-appdata"
 
 
 # ---------------------------------------------------------------------------
@@ -581,6 +584,93 @@ class BuildModuleConfigNonDailyTests(unittest.TestCase):
         tp = cfg["trailblazePower"]
         self.assertFalse(tp["useBuildTarget"])
         self.assertTrue(cfg["cosmicStrife"]["currencyWars.enabled"])
+
+
+class BuildModuleConfigTaskDetailTests(unittest.TestCase):
+    """SRA 托管模块使用脚本级详细配置。"""
+
+    def test_receive_rewards_uses_individual_switches(self) -> None:
+        script_config = _ScriptConfig(
+            {
+                "SRAReceiveRewards": {
+                    "TrailblazerProfile": False,
+                    "Assignments": True,
+                    "Mail": False,
+                    "DailyTraining": True,
+                    "NamelessHonor": False,
+                    "GiftOfOdyssey": True,
+                    "RedeemCode": False,
+                }
+            }
+        )
+        cfg = build_sra_module_config(
+            get_module("ReceiveRewards"),
+            script_config,
+            _EmptyStageUserConfig(),
+        )
+
+        self.assertEqual(
+            cfg["receiveRewards"]["rewards"],
+            [False, True, False, True, False, True, False],
+        )
+
+    def test_receive_rewards_can_skip_only_redeem_codes(self) -> None:
+        cfg = build_sra_module_config(
+            get_module("ReceiveRewards"),
+            _ScriptConfig(),
+            _EmptyStageUserConfig(),
+            redeem_codes_enabled=False,
+        )
+
+        self.assertTrue(cfg["receiveRewards"]["enabled"])
+        self.assertEqual(
+            cfg["receiveRewards"]["rewards"],
+            [True, True, True, True, True, True, False],
+        )
+        self.assertEqual(cfg["receiveRewards"]["redeemCodes"], "")
+
+    def test_divergent_universe_uses_detail_options(self) -> None:
+        script_config = _ScriptConfig(
+            {
+                "SRADivergentUniverse": {
+                    "RunTimes": 7,
+                    "UseTechnique": True,
+                    "PointRewards": False,
+                }
+            }
+        )
+        cfg = build_sra_module_config(
+            get_module("DivergentUniverse"),
+            script_config,
+            _EmptyStageUserConfig(),
+        )
+
+        cosmic = cfg["cosmicStrife"]
+        self.assertEqual(cosmic["divergentUniverse.runtimes"], 7)
+        self.assertTrue(cosmic["divergentUniverse.useTechnique"])
+        self.assertFalse(cosmic["pointRewards.enabled"])
+
+    def test_currency_wars_uses_detail_options(self) -> None:
+        script_config = _ScriptConfig(
+            {
+                "SRA": {"Path": ""},
+                "SRACurrencyWars": {
+                    "Mode": "overclock",
+                    "Difficulty": "highest",
+                    "RunTimes": 3,
+                },
+            }
+        )
+        cfg = build_sra_module_config(
+            get_module("CurrencyWars"),
+            script_config,
+            _ScriptConfig({"Info": {"Name": "test"}}),
+        )
+
+        cosmic = cfg["cosmicStrife"]
+        self.assertEqual(cosmic["currencyWars.mode"], 1)
+        self.assertEqual(cosmic["currencyWars.difficulty"], 1)
+        self.assertEqual(cosmic["currencyWars.runtimes"], 3)
 
 
 class CultivationTargetFailureOutputTests(unittest.TestCase):

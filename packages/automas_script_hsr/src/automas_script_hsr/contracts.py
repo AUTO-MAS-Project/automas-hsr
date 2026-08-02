@@ -18,8 +18,23 @@ if TYPE_CHECKING:
 HSREngine = Literal["SRA", "M7A"]
 HSRPhase = Literal["daily", "weekly"]
 HSRRunStatus = Literal["completed", "failed", "incomplete", "skipped"]
+HSRManagedFieldType = Literal[
+    "boolean",
+    "integer",
+    "number",
+    "string",
+    "select",
+    "json",
+    "stage",
+]
 HSRUpdateMode = Literal["external", "managed", "custom-fork"]
 HSRUpdateChannel = Literal["stable", "prerelease"]
+HSRBrowserHandoffCompatibility = Literal[
+    "unsupported",
+    "requires-mas-external-owner-build",
+    "requires-mas-external-session-build",
+    "supported",
+]
 HSRLogCallback = Callable[[str], None]
 
 
@@ -49,6 +64,8 @@ class HSRAdapterDescriptor:
     tasks: tuple[HSRTaskDescriptor, ...]
     supported_modes: tuple[str, ...] = ("AutoProxy",)
     capabilities: frozenset[str] = frozenset()
+    browser_handoff_compatibility: HSRBrowserHandoffCompatibility = "unsupported"
+    browser_handoff_upstream_supported: bool = False
 
     def asdict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -180,6 +197,78 @@ class HSRInstallationSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class HSRNativeConfigOption:
+    """One adapter-owned native configuration selectable by stable id."""
+
+    id: str
+    label: str
+    path: str
+
+    def asdict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class HSRNativeControlSnapshot:
+    """Read-only readiness snapshot for an upstream native-control surface."""
+
+    engine: HSREngine
+    configurator_ready: bool
+    direct_run_ready: bool
+    configurator_reason: str
+    direct_run_reason: str
+    launcher_path: str
+    selected_config: str
+    configs: tuple[HSRNativeConfigOption, ...] = ()
+
+    def asdict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class HSRManagedFieldOption:
+    """One value exposed by an adapter-discovered select field."""
+
+    value: Any
+    label: str
+
+    def asdict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class HSRManagedField:
+    """A native setting discovered from the configured SRA/M7A installation."""
+
+    key: str
+    label: str
+    type: HSRManagedFieldType
+    value: Any
+    description: str = ""
+    options: tuple[HSRManagedFieldOption, ...] = ()
+    minimum: float | None = None
+    maximum: float | None = None
+    readonly: bool = False
+
+    def asdict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class HSRManagedModule:
+    """Per-engine dynamic form for one canonical managed task."""
+
+    key: str
+    engine: HSREngine
+    fields: tuple[HSRManagedField, ...]
+    source: str
+    warnings: tuple[str, ...] = ()
+
+    def asdict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
 class HSRStageOption:
     """统一阶段选项。"""
 
@@ -301,6 +390,25 @@ class HSRTaskCatalogProvider(Protocol):
 
 
 @runtime_checkable
+class HSRManagedConfigProvider(Protocol):
+    """Optional adapter surface that discovers native managed-task fields."""
+
+    def list_managed_modules(
+        self,
+        *,
+        script_config: Any,
+        user_config: Any | None,
+    ) -> tuple[HSRManagedModule, ...] | Awaitable[tuple[HSRManagedModule, ...]]: ...
+
+
+@runtime_checkable
+class HSRRedeemCodeProvider(Protocol):
+    """Optional adapter surface exposing its native redemption-code revision."""
+
+    def redeem_code_fingerprint(self, *, script_config: Any) -> str: ...
+
+
+@runtime_checkable
 class HSRUpdateProvider(Protocol):
     """Read-only installation inspection and update-policy contract."""
 
@@ -308,6 +416,57 @@ class HSRUpdateProvider(Protocol):
     managed_layout: HSRManagedUpdateLayout
 
     def inspect(self, script_config: Any) -> HSRInstallationSnapshot: ...
+
+
+@runtime_checkable
+class HSRConfiguratorSession(Protocol):
+    """Exact configurator process launched by AUTO-MAS."""
+
+    @property
+    def pid(self) -> int | None: ...
+
+    @property
+    def running(self) -> bool: ...
+
+    async def wait(self) -> int: ...
+
+    async def close(self) -> None: ...
+
+
+@runtime_checkable
+class HSRDirectControlSession(Protocol):
+    """One native full-plan process using a per-user config snapshot."""
+
+    async def run(self, timeout_seconds: int) -> HSRRunResult: ...
+
+    async def cancel(self) -> None: ...
+
+    async def close(self) -> None: ...
+
+
+@runtime_checkable
+class HSRNativeControlProvider(Protocol):
+    """Optional adapter surface for native configuration and direct execution."""
+
+    engine: HSREngine
+
+    def inspect(self, script_config: Any) -> HSRNativeControlSnapshot: ...
+
+    async def open_configurator(
+        self,
+        *,
+        script_config: Any,
+        log: HSRLogCallback,
+    ) -> HSRConfiguratorSession: ...
+
+    async def open_direct_session(
+        self,
+        *,
+        script_config: Any,
+        config_content: str,
+        session_id: str,
+        log: HSRLogCallback,
+    ) -> HSRDirectControlSession: ...
 
 
 @runtime_checkable
@@ -349,6 +508,7 @@ class HSRAdapterGroup:
     task_catalog: HSRTaskCatalogProvider
     controller: HSRController
     update_provider: HSRUpdateProvider | None = None
+    native_control: HSRNativeControlProvider | None = None
 
     @property
     def descriptor(self) -> HSRAdapterDescriptor:

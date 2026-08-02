@@ -27,6 +27,7 @@ import uuid
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import datetime
+from inspect import isawaitable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -37,6 +38,7 @@ from app.utils import ProcessManager, get_logger, is_process_running
 from app.utils.constants import UTC4, UTC8
 from automas_script_hsr.contracts import (
     HSRNativeRunResult,
+    HSRRedeemCodeProvider,
     HSRRunRequest,
     HSRRunResult,
     HSRTaskDescriptor,
@@ -149,6 +151,7 @@ class HSRAutoProxyTask(TaskExecuteBase):
         self.steps_count: int = 0
         self.crashed: bool = False
         self.error_message: str = ""
+        self._managed_options_cache: dict[tuple[int, str, str], dict[str, Any]] = {}
 
     async def _open_adapter_sessions(self) -> None:
         """Open only the controller sessions effective for this script."""
@@ -644,6 +647,101 @@ class HSRAutoProxyTask(TaskExecuteBase):
 
         return self._timeout_seconds_for_phase(phase)
 
+    def _managed_module_values(
+        self,
+        *,
+        assigned_script: str,
+        module_key: str,
+        user_cfg: Any,
+    ) -> dict[str, Any]:
+        """Read the same native+user values shown by the dynamic user form."""
+
+        raw_options = user_cfg.get("Managed", "Options")
+        raw_engine = (
+            raw_options.get(assigned_script)
+            if isinstance(raw_options, dict)
+            else None
+        )
+        raw_module = (
+            raw_engine.get(module_key) if isinstance(raw_engine, dict) else None
+        )
+        fallback = dict(raw_module) if isinstance(raw_module, dict) else {}
+
+        cache = getattr(self, "_managed_options_cache", None)
+        if cache is None:
+            cache = {}
+            self._managed_options_cache = cache
+        cache_key = (id(user_cfg), assigned_script, module_key)
+        if cache_key in cache:
+            return dict(cache[cache_key])
+
+        registry = getattr(getattr(self, "runtime", None), "registry", None)
+        if registry is None:
+            cache[cache_key] = fallback
+            return dict(fallback)
+        try:
+            group = registry.get_group(assigned_script)
+            loader = getattr(group.task_catalog, "list_managed_modules", None)
+            if loader is None:
+                cache[cache_key] = fallback
+                return dict(fallback)
+            modules = loader(
+                script_config=self.script_config,
+                user_config=user_cfg,
+            )
+            if isawaitable(modules):
+                close = getattr(modules, "close", None)
+                if callable(close):
+                    close()
+                cache[cache_key] = fallback
+                return dict(fallback)
+            for module in modules:
+                if module.key == module_key and module.engine == assigned_script:
+                    values = {field.key: field.value for field in module.fields}
+                    cache[cache_key] = values
+                    return dict(values)
+        except Exception:  # adapter will report the precise error when it runs
+            pass
+        cache[cache_key] = fallback
+        return dict(fallback)
+
+    def _daily_native_modes(
+        self,
+        *,
+        assigned_script: str,
+        user_cfg: Any,
+    ) -> tuple[bool, bool]:
+        values = HSRAutoProxyTask._managed_module_values(
+            self,
+            assigned_script=assigned_script,
+            module_key="Daily",
+            user_cfg=user_cfg,
+        )
+        legacy_target = bool(
+            self.script_config.get("CultivationTarget", "Enabled")
+        )
+        if assigned_script == "SRA":
+            return (
+                bool(values.get("useBuildTarget", legacy_target)),
+                bool(values.get("activity.enabled", False)),
+            )
+        activity_enabled = bool(values.get("activity_enable", False)) and any(
+            bool(value)
+            for key, value in values.items()
+            if key.startswith("activity_")
+            and key.endswith("_enable")
+            and key
+            not in {
+                "activity_enable",
+                "activity_dailycheckin_enable",
+                "activity_journey_highlights_notification_enable",
+            }
+        )
+        return (
+            bool(values.get("build_target_enable", legacy_target)),
+            activity_enabled,
+        )
+
     def _resolve_daily_runnable_parts(
         self,
         *,
@@ -662,17 +760,22 @@ class HSRAutoProxyTask(TaskExecuteBase):
         完成状态。M7A 仍由 MAS 的周常开关与手动 EOW 关卡控制。
         """
 
-        cultivation_enabled = bool(
-            self.script_config.get("CultivationTarget", "Enabled")
+        cultivation_enabled, native_activity_enabled = (
+            HSRAutoProxyTask._daily_native_modes(
+                self,
+            assigned_script=assigned_script,
+            user_cfg=user_cfg,
+            )
         )
 
         if assigned_script == "SRA":
             main_configured = (
-                get_sra_native_stage(read_native_main_stage(user_cfg)) is not None
+                get_sra_native_stage(read_native_main_stage(user_cfg, "SRA"))
+                is not None
             )
             eow_configured = (
                 get_sra_native_stage(
-                    read_native_stage(user_cfg, "ScriptEchoOfWar")
+                    read_native_stage(user_cfg, "ScriptEchoOfWar", "SRA")
                 )
                 is not None
             )
@@ -680,7 +783,7 @@ class HSRAutoProxyTask(TaskExecuteBase):
             main_configured = resolve_m7a_main_stage(user_cfg) is not None
             eow_configured = resolve_m7a_eow_stage(user_cfg) is not None
 
-        if cultivation_enabled:
+        if cultivation_enabled or native_activity_enabled:
             main_configured = True
 
         sra_target_owns_eow = cultivation_enabled and assigned_script == "SRA"
@@ -708,6 +811,81 @@ class HSRAutoProxyTask(TaskExecuteBase):
             )
 
         return main_configured, effective_eow_enabled
+
+    def _resolve_redeem_code_policy(
+        self,
+        *,
+        engine: Literal["SRA", "M7A"],
+        user_cfg,
+        user_name: str,
+    ) -> tuple[bool, str | None]:
+        """Return whether this user's native redemption-code subtask should run."""
+
+        values = HSRAutoProxyTask._managed_module_values(
+            self,
+            assigned_script=engine,
+            module_key="ReceiveRewards",
+            user_cfg=user_cfg,
+        )
+        if engine == "SRA":
+            field_key = "rewards.6"
+            legacy_group = "SRAReceiveRewards"
+        else:
+            field_key = "reward_redemption_code_enable"
+            legacy_group = "M7AReceiveRewards"
+        legacy_value = self.script_config.get(legacy_group, "RedeemCode")
+        selected = bool(
+            values.get(
+                field_key,
+                True if legacy_value is None else legacy_value,
+            )
+        )
+        if not selected:
+            self._append_log(
+                f"用户「{user_name}」已关闭 {engine} 兑换码奖励，本轮跳过"
+            )
+            return False, None
+
+        only_when_changed = self.script_config.get(
+            "Game", "RedeemCodesOnlyWhenChanged"
+        )
+        if only_when_changed is False:
+            return True, None
+
+        try:
+            provider = self.runtime.registry.get_group(engine).task_catalog
+            if not isinstance(provider, HSRRedeemCodeProvider):
+                raise TypeError(f"{engine} 适配器未提供兑换码指纹")
+            fingerprint = provider.redeem_code_fingerprint(
+                script_config=self.script_config
+            )
+            if not isinstance(fingerprint, str) or not fingerprint:
+                raise ValueError(f"{engine} 兑换码指纹为空")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"用户「{user_name}」读取 {engine} 兑换码版本失败，"
+                f"本轮保守执行兑换码任务: {exc}"
+            )
+            self._append_log(
+                f"用户「{user_name}」无法确认 {engine} 兑换码是否变化，"
+                "本轮仍执行兑换码领取"
+            )
+            return True, None
+
+        data_field = f"{engine}RedeemCodeFingerprint"
+        previous = str(user_cfg.get("Data", data_field) or "")
+        if previous == fingerprint:
+            self._append_log(
+                f"用户「{user_name}」{engine} 兑换码未变化，"
+                "本轮只跳过兑换码领取"
+            )
+            return False, fingerprint
+
+        reason = "首次执行" if not previous else "检测到源配置变化"
+        self._append_log(
+            f"用户「{user_name}」{engine} 兑换码{reason}，本轮执行兑换码领取"
+        )
+        return True, fingerprint
 
     def _build_phase_items(
         self,
@@ -749,10 +927,13 @@ class HSRAutoProxyTask(TaskExecuteBase):
             assigned = get_assigned_script(
                 module,
                 self.script_config,
+                user_config=user_cfg,
                 effective_engines=self.runtime.effective_engines,
             )
             module_daily_eow_enabled = daily_eow_enabled
             monitor_eow_completion = False
+            redeem_codes_enabled = True
+            redeem_code_fingerprint: str | None = None
             if module.key == "Daily":
                 main_configured, module_daily_eow_enabled = (
                     self._resolve_daily_runnable_parts(
@@ -780,9 +961,19 @@ class HSRAutoProxyTask(TaskExecuteBase):
                     module_daily_eow_enabled
                     or (
                         assigned == "SRA"
-                        and bool(
-                            self.script_config.get("CultivationTarget", "Enabled")
-                        )
+                        and HSRAutoProxyTask._daily_native_modes(
+                            self,
+                            assigned_script=assigned,
+                            user_cfg=user_cfg,
+                        )[0]
+                    )
+                )
+            elif module.key == "ReceiveRewards":
+                redeem_codes_enabled, redeem_code_fingerprint = (
+                    self._resolve_redeem_code_policy(
+                        engine=assigned,
+                        user_cfg=user_cfg,
+                        user_name=user_name,
                     )
                 )
 
@@ -806,8 +997,13 @@ class HSRAutoProxyTask(TaskExecuteBase):
                         user_name=user_name,
                         daily_eow_enabled=module_daily_eow_enabled,
                         monitor_eow_completion=monitor_eow_completion,
+                        redeem_codes_enabled=redeem_codes_enabled,
+                        redeem_code_fingerprint=redeem_code_fingerprint,
                     ),
-                    extra={"daily_eow_enabled": module_daily_eow_enabled},
+                    extra={
+                        "daily_eow_enabled": module_daily_eow_enabled,
+                        "redeem_codes_enabled": redeem_codes_enabled,
+                    },
                 )
             )
 
@@ -823,6 +1019,8 @@ class HSRAutoProxyTask(TaskExecuteBase):
         user_name: str,
         daily_eow_enabled: bool,
         monitor_eow_completion: bool = False,
+        redeem_codes_enabled: bool = True,
+        redeem_code_fingerprint: str | None = None,
     ):
         """Build core-owned completion handling for a normalized module result."""
 
@@ -856,6 +1054,23 @@ class HSRAutoProxyTask(TaskExecuteBase):
                 )
 
             return on_weekly_success
+        if (
+            module_key == "ReceiveRewards"
+            and redeem_codes_enabled
+            and redeem_code_fingerprint is not None
+        ):
+            return lambda _result: self._queue_data_writeback(
+                user_id=user_id,
+                user_name=user_name,
+                reason=f"{engine} 兑换码任务成功完成",
+                fields=[
+                    (
+                        "Data",
+                        f"{engine}RedeemCodeFingerprint",
+                        redeem_code_fingerprint,
+                    )
+                ],
+            )
         return None
 
     def _build_login_plan(

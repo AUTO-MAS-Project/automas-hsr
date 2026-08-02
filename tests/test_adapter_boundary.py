@@ -54,7 +54,7 @@ class AdapterBoundaryTests(unittest.TestCase):
         self.assertIn("已停止后续用户", manager)
 
         close_start = manual_review.index("async def _close_sra_session")
-        close_end = manual_review.index("async def _unsubscribe_broadcast", close_start)
+        close_end = manual_review.index("async def _ask_question", close_start)
         close_block = manual_review[close_start:close_end]
         self.assertLess(
             close_block.index("await session.close()"),

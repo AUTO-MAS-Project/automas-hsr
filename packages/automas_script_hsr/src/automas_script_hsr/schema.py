@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -10,12 +12,52 @@ from app.plugins.fields import PluginField
 from app.utils.constants import UTC4
 
 
+class Config(BaseModel):
+    """Plugin-level config entrypoint; HSR settings belong to script records."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class HSRModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    def get(self, group: str, field: str | None = None) -> Any:
+        """Provide the grouped ConfigBase read contract to runtime adapters."""
+
+        value = getattr(self, group, None)
+        if field is None:
+            return deepcopy(value)
+        if isinstance(value, BaseModel):
+            return deepcopy(getattr(value, field, None))
+        if isinstance(value, Mapping):
+            return deepcopy(value.get(field))
+        return None
 
 
 class HSRInfoConfig(HSRModel):
     Name: str = PluginField(default="新 HSR 脚本", title="脚本名称")
+
+
+class HSRControlConfig(HSRModel):
+    Direct: bool = PluginField(
+        default=False,
+        title="脚本直控",
+        help=(
+            "启用后跳过 MAS 的按用户、按模块配置接管，"
+            "直接运行所选引擎保存的原生配置。"
+        ),
+    )
+    Engine: Literal["SRA", "M7A"] = PluginField(
+        default="SRA",
+        title="直控引擎",
+        help="脚本直控一次只运行一个原生引擎，不根据任务映射自动猜测。",
+    )
+    TimeoutMinutes: Annotated[int, PydanticField(ge=1, le=1440)] = PluginField(
+        default=120,
+        title="直控超时（分钟）",
+        min=1,
+        max=1440,
+    )
 
 
 class HSRSRAConfig(HSRModel):
@@ -24,6 +66,11 @@ class HSRSRAConfig(HSRModel):
         title="SRA 路径",
         ui_type="path",
         path_kind="folder",
+    )
+    Config: str = PluginField(
+        default="",
+        title="SRA 原生配置",
+        help="脚本直控时运行的 SRA 原生配置名称。",
     )
 
 
@@ -42,6 +89,14 @@ class HSRM7AConfig(HSRModel):
 
 
 class HSRGameConfig(HSRModel):
+    Backend: Literal["local", "mas_cloud", "native_owned"] = PluginField(
+        default="local",
+        title="游戏后端",
+        help=(
+            "local=本地 StarRail.exe；mas_cloud=由 MAS 浏览器插件托管云星铁；"
+            "native_owned=由直控脚本自己的原生云游戏实现托管。"
+        ),
+    )
     Path: str = PluginField(
         default="",
         title="游戏路径",
@@ -54,6 +109,23 @@ class HSRGameConfig(HSRModel):
         title="等待启动时间（秒）",
         min=0,
         max=9999,
+    )
+    ForceResolution1920x1080: bool = PluginField(
+        default=False,
+        title="运行时设为 1920×1080",
+        help=(
+            "MAS 启动本地游戏前临时修改当前用户的星铁分辨率注册表，"
+            "并以 1920×1080 窗口模式启动；"
+            "任务完成、失败或手动停止并关闭游戏后恢复原值。"
+        ),
+    )
+    RedeemCodesOnlyWhenChanged: bool = PluginField(
+        default=True,
+        title="兑换码仅在变化时执行",
+        help=(
+            "仅用于 MAS 管控模式。每个用户在每个引擎上首次执行一次；"
+            "此后仅当 SRA / 三月七助手原生配置中的兑换码变化时再次执行。"
+        ),
     )
 
 
@@ -94,6 +166,110 @@ class HSRTaskMappingConfig(HSRModel):
     )
 
 
+class HSRSRAReceiveRewardsConfig(HSRModel):
+    TrailblazerProfile: bool = PluginField(
+        default=True,
+        title="签证（支援）奖励",
+    )
+    Assignments: bool = PluginField(default=True, title="委托奖励")
+    Mail: bool = PluginField(default=True, title="邮件奖励")
+    DailyTraining: bool = PluginField(default=True, title="每日实训奖励")
+    NamelessHonor: bool = PluginField(default=True, title="无名勋礼奖励")
+    GiftOfOdyssey: bool = PluginField(default=True, title="巡星之礼")
+    RedeemCode: bool = PluginField(
+        default=True,
+        title="兑换码",
+        help="只决定是否执行兑换；兑换码内容仍由 SRA 原生配置维护。",
+    )
+
+
+class HSRSRADivergentUniverseConfig(HSRModel):
+    RunTimes: Annotated[int, PydanticField(ge=1, le=999)] = PluginField(
+        default=20,
+        title="运行次数",
+        min=1,
+        max=999,
+    )
+    UseTechnique: bool = PluginField(default=False, title="使用秘技")
+    PointRewards: bool = PluginField(default=True, title="领取积分奖励")
+
+
+class HSRSRACurrencyWarsConfig(HSRModel):
+    Mode: Literal["normal", "overclock"] = PluginField(
+        default="normal",
+        title="博弈类别",
+    )
+    Difficulty: Literal["lowest", "highest"] = PluginField(
+        default="lowest",
+        title="难度",
+    )
+    RunTimes: Annotated[int, PydanticField(ge=1, le=999)] = PluginField(
+        default=1,
+        title="运行次数",
+        min=1,
+        max=999,
+    )
+
+
+class HSRM7AReceiveRewardsConfig(HSRModel):
+    RunDailyTraining: bool = PluginField(default=True, title="完成每日实训")
+    UseSynthesis: bool = PluginField(default=True, title="使用合成材料")
+    UseHimekoTrial: bool = PluginField(default=False, title="使用姬子试用")
+    UseMemoryOne: bool = PluginField(default=False, title="使用回忆一")
+    DailyCheckIn: bool = PluginField(default=True, title="活动每日签到")
+    Dispatch: bool = PluginField(default=True, title="委托奖励")
+    Mail: bool = PluginField(default=True, title="邮件奖励")
+    Support: bool = PluginField(default=True, title="支援奖励")
+    DailyTrainingReward: bool = PluginField(default=True, title="每日实训奖励")
+    NamelessHonor: bool = PluginField(default=True, title="无名勋礼奖励")
+    RedeemCode: bool = PluginField(default=True, title="兑换码奖励")
+    Achievement: bool = PluginField(default=False, title="成就奖励")
+    Messages: bool = PluginField(default=False, title="短信奖励")
+
+
+class HSRM7ADivergentUniverseConfig(HSRModel):
+    Mode: Literal["normal", "cycle"] = PluginField(
+        default="cycle",
+        title="演算类别",
+    )
+    Level: Annotated[int, PydanticField(ge=1, le=6)] = PluginField(
+        default=5,
+        title="难度等级",
+        min=1,
+        max=6,
+    )
+    BonusEnabled: bool = PluginField(
+        default=True,
+        title="自动饰品提取",
+        help="领取积分奖励后，使用沉浸器执行饰品提取。",
+    )
+
+
+class HSRM7ACurrencyWarsConfig(HSRModel):
+    Mode: Literal["normal", "overclock"] = PluginField(
+        default="normal",
+        title="博弈类别",
+    )
+    RankDifficulty: Literal["lowest", "current", "highest"] = PluginField(
+        default="lowest",
+        title="职级难度",
+    )
+    Strategy: Literal["default", "aglaea", "seele"] = PluginField(
+        default="aglaea",
+        title="货币战争策略",
+    )
+    RestartOnSpecialTags: bool = PluginField(
+        default=True,
+        title="特定词条接受重开",
+    )
+    FastMode: bool = PluginField(default=False, title="速通模式")
+    BonusEnabled: bool = PluginField(
+        default=True,
+        title="自动位面饰品提取",
+        help="领取积分奖励后，使用深度沉浸器执行位面饰品提取。",
+    )
+
+
 class HSRCultivationTargetConfig(HSRModel):
     Enabled: bool = PluginField(
         default=False,
@@ -123,6 +299,10 @@ class HSRCultivationTargetConfig(HSRModel):
 
 class HSRConfig(HSRModel):
     Info: HSRInfoConfig = PluginField(default_factory=HSRInfoConfig, title="基础信息")
+    Control: HSRControlConfig = PluginField(
+        default_factory=HSRControlConfig,
+        title="脚本直控",
+    )
     SRA: HSRSRAConfig = PluginField(default_factory=HSRSRAConfig, title="SRA")
     M7A: HSRM7AConfig = PluginField(default_factory=HSRM7AConfig, title="三月七助手")
     Game: HSRGameConfig = PluginField(default_factory=HSRGameConfig, title="游戏配置")
@@ -130,6 +310,30 @@ class HSRConfig(HSRModel):
     TaskMapping: HSRTaskMappingConfig = PluginField(
         default_factory=HSRTaskMappingConfig,
         title="任务引擎映射",
+    )
+    SRAReceiveRewards: HSRSRAReceiveRewardsConfig = PluginField(
+        default_factory=HSRSRAReceiveRewardsConfig,
+        title="SRA 领取奖励",
+    )
+    SRADivergentUniverse: HSRSRADivergentUniverseConfig = PluginField(
+        default_factory=HSRSRADivergentUniverseConfig,
+        title="SRA 差分宇宙",
+    )
+    SRACurrencyWars: HSRSRACurrencyWarsConfig = PluginField(
+        default_factory=HSRSRACurrencyWarsConfig,
+        title="SRA 货币战争",
+    )
+    M7AReceiveRewards: HSRM7AReceiveRewardsConfig = PluginField(
+        default_factory=HSRM7AReceiveRewardsConfig,
+        title="三月七领取奖励",
+    )
+    M7ADivergentUniverse: HSRM7ADivergentUniverseConfig = PluginField(
+        default_factory=HSRM7ADivergentUniverseConfig,
+        title="三月七差分宇宙",
+    )
+    M7ACurrencyWars: HSRM7ACurrencyWarsConfig = PluginField(
+        default_factory=HSRM7ACurrencyWarsConfig,
+        title="三月七货币战争",
     )
     CultivationTarget: HSRCultivationTargetConfig = PluginField(
         default_factory=HSRCultivationTargetConfig,
@@ -271,6 +475,18 @@ class HSRUserDataConfig(HSRModel):
     WeeklyLastCompletionDate: str = PluginField(default="2000-01-01", title="周常完成日期")
     WeeklyCompletedThisWeek: bool = PluginField(default=False, title="周常本周完成")
     WeeklyLastResetWeek: str = PluginField(default="2000-W01", title="周常重置周")
+    SRARedeemCodeFingerprint: str = PluginField(
+        default="",
+        title="SRA 兑换码指纹",
+        readonly=True,
+        hidden=True,
+    )
+    M7ARedeemCodeFingerprint: str = PluginField(
+        default="",
+        title="三月七助手兑换码指纹",
+        readonly=True,
+        hidden=True,
+    )
 
 
 class HSRUserTaskSwitchConfig(HSRModel):
@@ -311,6 +527,50 @@ class HSRUserTaskOptConfig(HSRModel):
     ] = PluginField(default="Monday", title="历战余响开始星期")
 
 
+class HSRUserControlConfig(HSRModel):
+    Mode: Literal["managed", "direct"] = PluginField(
+        default="managed",
+        title="控制方式",
+        help="managed=MAS 管控；direct=把该用户的原生配置交给脚本 CLI 执行",
+    )
+    SRA: bool = PluginField(default=False, title="直控 SRA")
+    M7A: bool = PluginField(default=False, title="直控三月七助手")
+
+
+class HSRUserManagedConfig(HSRModel):
+    TaskMapping: dict[str, str] = PluginField(
+        default_factory=dict,
+        title="用户任务引擎映射",
+        ui_type="json",
+        json_type="object",
+    )
+    Options: dict[str, Any] = PluginField(
+        default_factory=dict,
+        title="动态原生任务选项",
+        ui_type="json",
+        json_type="object",
+    )
+
+
+class HSRUserDirectConfig(HSRModel):
+    SRAConfig: str = PluginField(
+        default="",
+        title="SRA 直控配置快照",
+        sensitive=True,
+        hidden=True,
+    )
+    M7AConfig: str = PluginField(
+        default="",
+        title="三月七助手直控配置快照",
+        sensitive=True,
+        hidden=True,
+    )
+    SRAImportedAt: str = PluginField(default="", title="SRA 配置导入时间")
+    M7AImportedAt: str = PluginField(default="", title="三月七配置导入时间")
+    SRASource: str = PluginField(default="", title="SRA 配置来源")
+    M7ASource: str = PluginField(default="", title="三月七配置来源")
+
+
 class HSRUserNotifyConfig(HSRModel):
     Enabled: bool = PluginField(default=False, title="启用通知")
     IfSendStatistic: bool = PluginField(default=False, title="发送统计")
@@ -336,4 +596,16 @@ class HSRUserConfig(HSRModel):
     )
     Stage: HSRUserStageConfig = PluginField(default_factory=HSRUserStageConfig, title="关卡配置")
     TaskOpt: HSRUserTaskOptConfig = PluginField(default_factory=HSRUserTaskOptConfig, title="任务选项")
+    Control: HSRUserControlConfig = PluginField(
+        default_factory=HSRUserControlConfig,
+        title="控制方式",
+    )
+    Managed: HSRUserManagedConfig = PluginField(
+        default_factory=HSRUserManagedConfig,
+        title="MAS 管控配置",
+    )
+    Direct: HSRUserDirectConfig = PluginField(
+        default_factory=HSRUserDirectConfig,
+        title="脚本直控配置",
+    )
     Notify: HSRUserNotifyConfig = PluginField(default_factory=HSRUserNotifyConfig, title="通知")

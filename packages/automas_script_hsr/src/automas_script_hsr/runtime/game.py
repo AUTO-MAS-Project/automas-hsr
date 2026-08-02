@@ -29,6 +29,7 @@ from app.services.system import System
 from app.utils import ProcessInfo, get_logger, is_process_running
 
 from .log_detect import has_screenshot_window_unavailable_output
+from .game_resolution import HSRGameResolutionOverride
 
 
 logger = get_logger("HSR 切号")
@@ -38,6 +39,52 @@ HSR_GAME_FOREGROUND_SETTLE_SECONDS = 2
 HSR_SCRIPT_SWITCH_DELAY_SECONDS = 5
 HSR_SRA_WINDOW_RECOVERY_MIN_INTERVAL_SECONDS = 5
 HSR_GAME_PROCESS_NAME = "StarRail.exe"
+
+
+def _force_resolution_enabled(script_config: Any) -> bool:
+    return bool(script_config.get("Game", "ForceResolution1920x1080"))
+
+
+def prepare_game_resolution_if_needed(
+    runtime: Any,
+    script_config: Any,
+    append_log: Callable[[str], None],
+) -> None:
+    """Apply the registry override immediately before MAS launches the game."""
+
+    if not _force_resolution_enabled(script_config):
+        return
+
+    override = runtime.game_resolution_override
+    if override is None:
+        override = HSRGameResolutionOverride()
+        first_apply = override.apply()
+        runtime.game_resolution_override = override
+    else:
+        first_apply = override.apply()
+
+    if first_apply:
+        append_log(
+            "已临时把星铁注册表设为 1920×1080 窗口模式；"
+            "游戏关闭后将恢复原值"
+        )
+    else:
+        append_log("重新启动游戏前已再次应用临时 1920×1080 窗口模式")
+
+
+def restore_game_resolution_if_needed(
+    runtime: Any,
+    append_log: Callable[[str], None],
+) -> None:
+    """Restore the original registry only after the game close attempt."""
+
+    override = runtime.game_resolution_override
+    if override is None:
+        return
+    restored = override.restore()
+    runtime.game_resolution_override = None
+    if restored:
+        append_log("已恢复任务开始前的星铁分辨率注册表")
 
 
 def _is_config_value_readable(user_config: Any, group: str, key: str) -> bool:
@@ -305,6 +352,14 @@ class HSRAccountSwitcher:
         self.runtime.game_exe_path = game_exe_path
         process_name = HSR_GAME_PROCESS_NAME
         if process_name and is_process_running(process_name):
+            if (
+                _force_resolution_enabled(self.script_config)
+                and self.runtime.game_resolution_override is None
+            ):
+                self._append_log(
+                    "检测到游戏已在运行，本轮不会中途修改分辨率；"
+                    "请关闭游戏后重新执行以应用 1920×1080"
+                )
             self._append_log(
                 f"检测到游戏进程已在运行（{process_name}），跳过重复启动"
             )
@@ -315,6 +370,12 @@ class HSRAccountSwitcher:
 
         if not game_exe_path.exists():
             raise RuntimeError(f"游戏启动文件不存在：{game_exe_path}")
+
+        prepare_game_resolution_if_needed(
+            self.runtime,
+            self.script_config,
+            self._append_log,
+        )
 
         game_args = self.split_game_arguments(
             self.script_config.get("Game", "Arguments")

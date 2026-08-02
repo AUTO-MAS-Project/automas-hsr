@@ -27,12 +27,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from app.core import Config
 from app.models.task import LogRecord, ScriptItem, TaskExecuteBase, UserItem
 from app.plugins.script_config_store import ScriptConfigStore
 from app.services import Notify
 from app.utils import get_logger
 from app.utils.constants import TASK_MODE_ZH, UTC4, UTC8
+from ..native_control import get_user_direct_config, resolve_user_control
 from .autoproxy import HSRAutoProxyTask
 from .history import general_log_result
 from .manual_review import HSRManualReviewTask
@@ -47,9 +50,11 @@ from .notify import push_notification
 from .config_access import resolve_script_storage
 from .locks import acquire_external_path_locks, release_external_path_locks
 from .game import (
+    HSRAccountSwitcher,
     check_user_credentials,
     close_game_if_needed,
     resolve_game_executable_path,
+    restore_game_resolution_if_needed,
     stop_external_processes,
 )
 logger = get_logger("HSR 调度器")
@@ -58,6 +63,25 @@ METHOD_BOOK: dict[str, type[HSRAutoProxyTask | HSRManualReviewTask]] = {
     "AutoProxy": HSRAutoProxyTask,
     "ManualReview": HSRManualReviewTask,
 }
+
+
+def _summarize_validation_error(exc: ValidationError, *, limit: int = 8) -> str:
+    """只输出字段位置和错误类型，禁止把配置 input/secret 回显到日志或界面。"""
+
+    errors = exc.errors(
+        include_url=False,
+        include_context=False,
+        include_input=False,
+    )
+    summaries: list[str] = []
+    for item in errors[:limit]:
+        location = ".".join(str(part) for part in item.get("loc", ())) or "<root>"
+        error_type = str(item.get("type") or "validation_error")
+        summaries.append(f"{location} [{error_type}]")
+    remaining = len(errors) - len(summaries)
+    if remaining > 0:
+        summaries.append(f"另有 {remaining} 项错误")
+    return "；".join(summaries) or "<root> [validation_error]"
 
 
 def _resolve_external_lock_paths(
@@ -76,7 +100,14 @@ def _resolve_external_lock_paths(
 class HSRManager(TaskExecuteBase):
     """HSR 调度器，管理星穹铁道 M7A/SRA 双脚本任务。"""
 
-    def __init__(self, script_info: ScriptItem, *, provider: Any, registry: Any):
+    def __init__(
+        self,
+        script_info: ScriptItem,
+        *,
+        provider: Any,
+        registry: Any,
+        browser_runtime_getter=None,
+    ):
         super().__init__()
 
         if script_info.task_info is None:
@@ -86,6 +117,7 @@ class HSRManager(TaskExecuteBase):
         self.script_info = script_info
         self.provider = provider
         self.registry = registry
+        self._browser_runtime_getter = browser_runtime_getter
         self.check_result: str = "-"
         self.begin_time: str = ""
         self.crashed: bool = False
@@ -124,11 +156,20 @@ class HSRManager(TaskExecuteBase):
     async def _stop_external_processes(self) -> None:
         """停止当前仍在运行的 SRA/M7A 子进程。"""
 
+        errors: list[str] = []
+        for engine, session in reversed(list(self._runtime.sessions.items())):
+            try:
+                await session.cancel()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{engine}: {type(exc).__name__}: {exc}")
+
         await stop_external_processes(
             self._runtime,
             self._append_log,
             self.script_config,
         )
+        if errors:
+            raise RuntimeError("停止 HSR 外部会话失败：" + "；".join(errors))
 
     async def _close_game_if_needed(self) -> None:
         """任务结束后关闭由 MAS 本次启动的游戏。"""
@@ -141,6 +182,11 @@ class HSRManager(TaskExecuteBase):
             self.script_config,
             self._append_log,
         )
+
+    def _restore_game_resolution_if_needed(self) -> None:
+        """关闭游戏后恢复本轮临时修改的星铁注册表。"""
+
+        restore_game_resolution_if_needed(self._runtime, self._append_log)
 
     async def check(self) -> str:
         """校验 HSR 配置是否可用，返回 'Pass' 或错误描述"""
@@ -169,13 +215,28 @@ class HSRManager(TaskExecuteBase):
         # 这里转成 check() 的可读失败文案，走 _report_check_failure 提示。
         try:
             self.script_config = await self.store.load_script_model()
-            self.user_config = await self.store.load_user_collection()
-        except ValueError as exc:  # ValidationError 是 ValueError 子类
-            logger.exception("HSR 配置加载失败，疑似配置结构与当前插件版本不匹配")
+        except ValidationError as exc:
+            error_summary = _summarize_validation_error(exc)
+            logger.error(
+                "HSR 配置加载失败，配置结构与当前插件模型不匹配："
+                f"{error_summary}"
+            )
             return (
                 "HSR 配置加载失败：存储中的配置与当前插件版本的结构不匹配"
-                "（常见于插件被回退到旧版本）。请在脚本配置页重新保存一次配置，"
-                f"或升级回原版本。原始错误：{exc}"
+                "。请核对以下字段，修正配置或安装匹配的插件版本："
+                f"{error_summary}"
+            )
+        try:
+            self.user_config = await self.store.load_user_collection()
+        except ValidationError as exc:
+            error_summary = _summarize_validation_error(exc)
+            logger.error(
+                "HSR 用户配置加载失败，配置结构与当前插件模型不匹配："
+                f"{error_summary}"
+            )
+            return (
+                "HSR 用户配置加载失败：存储中的用户配置与当前插件版本不匹配。"
+                f"请核对以下字段：{error_summary}"
             )
         snapshot = self.registry.snapshot(
             script_config=self.script_config,
@@ -192,27 +253,8 @@ class HSRManager(TaskExecuteBase):
             if adapter.get("ready") is False:
                 return str(adapter.get("ready_reason") or "HSR 引擎未就绪")
 
-        if self.task_info.mode == "ManualReview":
-            return self._check_manual_review(script_config)
-
-        for module in HSR_TASK_MODULES:
-            if not module_is_available(
-                module,
-                script_config,
-                effective_engines=self.effective_engines,
-            ):
-                continue
-            raw_assigned = script_config.get("TaskMapping", module.key)
-            if len(self.effective_engines) > 1 and not script_supports(
-                module.key, raw_assigned
-            ):
-                return (
-                    f"模块「{module.name}」的分配脚本 '{raw_assigned}' "
-                    f"不被该模块支持（仅支持：{'、'.join(module.supported_scripts)}）"
-                )
-
         has_executable_user = False
-        enabled_module_keys: set[str] = set()
+        requires_game = False
 
         assert self.user_config is not None
         for _uid, user_config in self.user_config.items():
@@ -221,6 +263,27 @@ class HSRManager(TaskExecuteBase):
             if user_config.get("Info", "RemainedDay") == 0:
                 continue
             has_executable_user = True
+
+            control = resolve_user_control(
+                user_config,
+                script_config=script_config,
+            )
+            user_name = str(user_config.get("Info", "Name") or _uid)
+            if control.mode == "direct":
+                if self.task_info.mode != "AutoProxy":
+                    return f"用户「{user_name}」启用了脚本直控，但直控仅支持自动代理"
+                if not control.engines:
+                    return f"用户「{user_name}」尚未启用任何直控脚本"
+                for engine in control.engines:
+                    if engine not in self.effective_engines:
+                        return f"用户「{user_name}」启用了 {engine} 直控，但该引擎当前不可用"
+                    group = self.registry.get_group(engine)
+                    if group.native_control is None:
+                        return f"HSR {engine} 适配器未提供脚本直控能力"
+                    if not get_user_direct_config(user_config, engine).strip():
+                        return f"用户「{user_name}」尚未导入 {engine} 原生配置快照"
+                requires_game = True
+                continue
 
             for module in HSR_TASK_MODULES:
                 if (
@@ -231,20 +294,34 @@ class HSRManager(TaskExecuteBase):
                     )
                     and user_config.get("TaskSwitch", module.key)
                 ):
-                    enabled_module_keys.add(module.key)
+                    assigned = get_assigned_script(
+                        module,
+                        script_config,
+                        user_config=user_config,
+                        effective_engines=self.effective_engines,
+                    )
+                    if not script_supports(module.key, assigned):
+                        return (
+                            f"用户「{user_name}」模块「{module.name}」的执行引擎 "
+                            f"{assigned} 不受支持"
+                        )
+                    requires_game = True
 
         if not has_executable_user:
             return "未找到任何可执行用户，请确保至少有一个启用且剩余天数不为 0 的用户"
 
-        if enabled_module_keys:
+        if requires_game:
             game_exe_path = resolve_game_executable_path(script_config)
             if not game_exe_path.exists():
                 return f"游戏启动文件不存在：{game_exe_path}"
 
+        if self.task_info.mode == "ManualReview":
+            return self._check_manual_review(script_config)
+
         if "SRA" in self.effective_engines:
             return self._validate_sra_user_credentials(
                 script_config,
-                only_sra_needed=False,
+                only_sra_needed=True,
             )
 
         return "Pass"
@@ -268,6 +345,7 @@ class HSRManager(TaskExecuteBase):
                 get_assigned_script(
                     module,
                     script_config,
+                    user_config=user_config,
                     effective_engines=self.effective_engines,
                 )
                 == "SRA"
@@ -287,6 +365,11 @@ class HSRManager(TaskExecuteBase):
             return "HSR 用户配置尚未加载"
         for _uid, user_config in self.user_config.items():
             if not self._is_executable_user(user_config):
+                continue
+            if resolve_user_control(
+                user_config,
+                script_config=script_config,
+            ).mode == "direct":
                 continue
             if (
                 only_sra_needed
@@ -373,7 +456,10 @@ class HSRManager(TaskExecuteBase):
             self.effective_engines,
             self.registry,
         )
-        self._external_path_locks = await acquire_external_path_locks(external_roots)
+        self._external_path_locks = await acquire_external_path_locks(
+            external_roots,
+            wait=False,
+        )
         self._append_log("HSR 外部脚本目录运行锁已获取")
 
         self.script_info.user_list = [
@@ -392,6 +478,91 @@ class HSRManager(TaskExecuteBase):
         self._append_log(
             f"HSR 配置已加载，可执行用户数：{len(self.script_info.user_list)}"
         )
+
+    async def _run_direct_user(self, user_item: UserItem, user_config: Any) -> int:
+        """Run all native CLI snapshots enabled for one user."""
+
+        if self.script_config is None:
+            raise RuntimeError("HSR 脚本配置尚未加载")
+        control = resolve_user_control(
+            user_config,
+            script_config=self.script_config,
+        )
+        user_name = str(user_config.get("Info", "Name") or user_item.name)
+        started_at = datetime.now()
+        log_item = LogRecord(status="HSR 脚本直控运行中")
+        user_item.log_record[started_at] = log_item
+        user_item.status = "运行"
+        log_start = len(self._log_lines)
+
+        switcher = HSRAccountSwitcher(
+            script_config=self.script_config,
+            runtime=self._runtime,
+            append_log=self._append_log,
+        )
+        self._runtime.game_launch_checked = False
+        await switcher.ensure_game_started_by_mas()
+        self._append_log(
+            f"用户「{user_name}」进入脚本直控；MAS 负责先启动游戏并跟踪脚本进程，"
+            f"原生配置原样执行：{'、'.join(control.engines)}"
+        )
+
+        summaries: list[str] = []
+        try:
+            for engine in control.engines:
+                await switcher.wait_before_external_script(engine, user_name)
+                group = self.registry.get_group(engine)
+                if group.native_control is None:
+                    raise RuntimeError(f"HSR {engine} 适配器未提供脚本直控能力")
+                session = await group.native_control.open_direct_session(
+                    script_config=self.script_config,
+                    config_content=get_user_direct_config(user_config, engine),
+                    session_id=user_item.user_id,
+                    log=self._append_log,
+                )
+                self._runtime.sessions[engine] = session
+                try:
+                    self.registry.track_session(engine, session)
+                except Exception as setup_error:
+                    try:
+                        await session.close()
+                    except Exception as cleanup_error:
+                        raise ExceptionGroup(
+                            f"HSR {engine} 直控会话注册与清理均失败",
+                            [setup_error, cleanup_error],
+                        ) from setup_error
+                    self._runtime.sessions.pop(engine, None)
+                    raise
+
+                try:
+                    result = await session.run(control.timeout_seconds)
+                    if not result.success:
+                        raise RuntimeError(
+                            result.error or f"{engine} 用户配置快照执行失败"
+                        )
+                    summary = result.summary or f"{engine} 用户配置快照执行完成"
+                    summaries.append(summary)
+                    self._append_log(f"用户「{user_name}」{summary}")
+                except asyncio.CancelledError:
+                    await session.cancel()
+                    raise
+                finally:
+                    try:
+                        await session.close()
+                    finally:
+                        if self._runtime.sessions.get(engine) is session:
+                            self._runtime.sessions.pop(engine, None)
+                        self.registry.release_session(engine, session)
+        except Exception:
+            user_item.status = "异常"
+            log_item.status = "HSR 脚本直控异常"
+            raise
+
+        user_item.status = "完成"
+        user_item.result = "；".join(summaries) or "HSR 脚本直控完成"
+        log_item.status = "HSR 脚本直控完成"
+        log_item.content.extend(f"{line}\n" for line in self._log_lines[log_start:])
+        return len(control.engines)
 
     async def main_task(self):
         """主任务入口。"""
@@ -428,15 +599,26 @@ class HSRManager(TaskExecuteBase):
                 self.script_info.current_index = user_index
                 proxy = None
                 try:
-                    proxy = task_cls(
-                        self.script_info,
-                        self.script_config,
-                        self.user_config,
-                        user_item,
-                        self._runtime,
+                    user_config = self.user_config[uuid.UUID(user_item.user_id)]
+                    control = resolve_user_control(
+                        user_config,
+                        script_config=self.script_config,
                     )
-                    await self.spawn(proxy)
-                    steps_count += getattr(proxy, "steps_count", 0)
+                    if control.mode == "direct":
+                        steps_count += await self._run_direct_user(
+                            user_item,
+                            user_config,
+                        )
+                    else:
+                        proxy = task_cls(
+                            self.script_info,
+                            self.script_config,
+                            self.user_config,
+                            user_item,
+                            self._runtime,
+                        )
+                        await self.spawn(proxy)
+                        steps_count += getattr(proxy, "steps_count", 0)
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # noqa: BLE001
@@ -456,7 +638,7 @@ class HSRManager(TaskExecuteBase):
                     )
                     continue
 
-                if proxy.crashed:
+                if proxy is not None and proxy.crashed:
                     cleanup_errors = await self._close_runtime_sessions()
                     if cleanup_errors:
                         raise RuntimeError(
@@ -646,6 +828,14 @@ class HSRManager(TaskExecuteBase):
             await self._close_game_if_needed()
         except Exception as e:  # noqa: BLE001
             msg = f"关闭 HSR 游戏进程失败：{e}"
+            logger.exception(msg)
+            self._append_log(msg)
+            final_errors.append(msg)
+
+        try:
+            self._restore_game_resolution_if_needed()
+        except Exception as e:  # noqa: BLE001
+            msg = f"恢复星铁分辨率注册表失败：{e}"
             logger.exception(msg)
             self._append_log(msg)
             final_errors.append(msg)

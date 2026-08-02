@@ -136,9 +136,10 @@ def get_assigned_script(
     module: HSRTaskModule,
     script_config,
     *,
+    user_config=None,
     effective_engines: tuple[ScriptType, ...] | None = None,
 ) -> ScriptType:
-    """Resolve a module to an effective engine for the current script."""
+    """Resolve a module to an effective engine for the current user."""
 
     effective = _resolve_effective_engines(script_config, effective_engines)
     supported = tuple(
@@ -146,7 +147,16 @@ def get_assigned_script(
     )
     if len(supported) == 1:
         return supported[0]  # type: ignore[return-value]
-    assigned = script_config.get("TaskMapping", module.key)
+    assigned = None
+    if user_config is not None:
+        try:
+            user_mapping = user_config.get("Managed", "TaskMapping")
+        except (AttributeError, KeyError, TypeError, ValueError):
+            user_mapping = None
+        if isinstance(user_mapping, dict):
+            assigned = user_mapping.get(module.key)
+    if assigned is None:
+        assigned = script_config.get("TaskMapping", module.key)
     normalized = "SRA" if assigned == "SRA" else "M7A"
     if normalized in supported:
         return normalized

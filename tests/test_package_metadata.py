@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import tomllib
 import unittest
 from pathlib import Path
@@ -9,36 +10,41 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = {
     "automas_hsr": {
         "name": "automas-hsr",
-        "version": "0.1.6",
+        "version": "0.1.9",
         "entry_point": None,
         "dependencies": {
-            "automas-script-hsr>=0.1.5,<0.2.0",
-            "automas-hsr-adapter-sra>=0.1.5,<0.2.0",
-            "automas-hsr-adapter-m7a>=0.1.6,<0.2.0",
+            "automas-script-hsr>=0.1.8,<0.2.0",
+            "automas-hsr-adapter-sra>=0.1.9,<0.2.0",
+            "automas-hsr-adapter-m7a>=0.1.9,<0.2.0",
         },
     },
     "automas_script_hsr": {
         "name": "automas-script-hsr",
-        "version": "0.1.5",
+        "version": "0.1.8",
         "entry_point": "automas_script_hsr.plugin:Plugin",
         "dependencies": {"jinja2>=3.1", "pydantic>=2"},
     },
     "automas_hsr_adapter_sra": {
         "name": "automas-hsr-adapter-sra",
-        "version": "0.1.5",
+        "version": "0.1.9",
         "entry_point": "automas_hsr_adapter_sra.plugin:Plugin",
-        "dependencies": {"automas-script-hsr>=0.1.5,<0.2.0"},
+        "dependencies": {"automas-script-hsr>=0.1.8,<0.2.0"},
     },
     "automas_hsr_adapter_m7a": {
         "name": "automas-hsr-adapter-m7a",
-        "version": "0.1.6",
+        "version": "0.1.9",
         "entry_point": "automas_hsr_adapter_m7a.plugin:Plugin",
-        "dependencies": {"automas-script-hsr>=0.1.5,<0.2.0", "PyYAML>=6"},
+        "dependencies": {"automas-script-hsr>=0.1.8,<0.2.0", "PyYAML>=6"},
     },
 }
 
 
 class PackageMetadataTests(unittest.TestCase):
+    @staticmethod
+    def _load_project(directory: str) -> dict:
+        pyproject = ROOT / "packages" / directory / "pyproject.toml"
+        return tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
+
     def test_package_metadata_and_entry_points(self) -> None:
         for directory, expected in PACKAGES.items():
             with self.subTest(package=directory):
@@ -76,12 +82,58 @@ class PackageMetadataTests(unittest.TestCase):
                     },
                 )
 
+    def test_internal_dependency_floors_match_release_matrix(self) -> None:
+        versions = {
+            expected["name"]: expected["version"] for expected in PACKAGES.values()
+        }
+        providers = {
+            "automas_hsr": (
+                "automas-script-hsr",
+                "automas-hsr-adapter-sra",
+                "automas-hsr-adapter-m7a",
+            ),
+            "automas_hsr_adapter_sra": ("automas-script-hsr",),
+            "automas_hsr_adapter_m7a": ("automas-script-hsr",),
+        }
+
+        for consumer, dependencies in providers.items():
+            declared = set(self._load_project(consumer).get("dependencies", []))
+            for provider in dependencies:
+                with self.subTest(consumer=consumer, provider=provider):
+                    self.assertIn(
+                        f"{provider}>={versions[provider]},<0.2.0",
+                        declared,
+                    )
+
     def test_repository_contains_agpl_license_and_lockfile(self) -> None:
         license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
         self.assertIn("GNU AFFERO GENERAL PUBLIC LICENSE", license_text)
         self.assertTrue((ROOT / "uv.lock").is_file())
         gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
         self.assertNotIn("uv.lock", gitignore.splitlines())
+
+    def test_runtime_plugins_export_empty_instance_config_model(self) -> None:
+        for directory, expected in PACKAGES.items():
+            if expected["entry_point"] is None:
+                continue
+            with self.subTest(package=directory):
+                if directory == "automas_script_hsr":
+                    source = (
+                        ROOT
+                        / "packages"
+                        / directory
+                        / "src"
+                        / directory
+                        / "schema.py"
+                    ).read_text(encoding="utf-8")
+                    self.assertIn("class Config(BaseModel):", source)
+                    self.assertIn('model_config = ConfigDict(extra="forbid")', source)
+                    continue
+                module = importlib.import_module(f"{directory}.schema")
+                model = module.Config
+                self.assertEqual(model.model_validate({}).model_dump(), {})
+                with self.assertRaises(ValueError):
+                    model.model_validate({"unexpected": True})
 
     def test_core_does_not_depend_on_host_script_record_type(self) -> None:
         registry = (
