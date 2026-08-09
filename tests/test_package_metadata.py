@@ -20,7 +20,7 @@ PACKAGES = {
     },
     "automas_script_hsr": {
         "name": "automas-script-hsr",
-        "version": "0.1.8",
+        "version": "0.1.9",
         "entry_point": "automas_script_hsr.plugin:Plugin",
         "dependencies": {"jinja2>=3.1", "pydantic>=2"},
     },
@@ -86,6 +86,10 @@ class PackageMetadataTests(unittest.TestCase):
         versions = {
             expected["name"]: expected["version"] for expected in PACKAGES.values()
         }
+        # The 0.1.9 core release keeps the public adapter contracts backward
+        # compatible, so existing adapters may continue declaring a 0.1.8
+        # minimum while the core distribution itself advances to 0.1.9.
+        versions["automas-script-hsr"] = "0.1.8"
         providers = {
             "automas_hsr": (
                 "automas-script-hsr",

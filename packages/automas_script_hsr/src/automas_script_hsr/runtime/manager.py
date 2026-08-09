@@ -572,10 +572,13 @@ class HSRManager(TaskExecuteBase):
         if self.check_result != "Pass":
             logger.error(f"HSR 配置检查未通过：{self.check_result}")
             self._append_log(f"HSR 配置检查未通过：{self.check_result}")
-            await Config.send_websocket_message(
+            from app.core.ws import Publisher, protocol
+            from app.models.schema import WSTaskNoticeData
+
+            await Publisher.send(
                 id=self.task_info.task_id,
-                type="Info",
-                data={"Error": self.check_result},
+                type=protocol.TASK_NOTICE,
+                data=WSTaskNoticeData(level="error", message=self.check_result),
             )
             return
 
@@ -788,10 +791,13 @@ class HSRManager(TaskExecuteBase):
         """通知失败时尽量提示前端；提示失败不影响任务收尾。"""
 
         try:
-            await Config.send_websocket_message(
+            from app.core.ws import Publisher, protocol
+            from app.models.schema import WSTaskNoticeData
+
+            await Publisher.send(
                 id=self.task_info.task_id,
-                type="Info",
-                data={"Error": message},
+                type=protocol.TASK_NOTICE,
+                data=WSTaskNoticeData(level="error", message=message),
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"发送 HSR 通知错误提示失败：{e}")
@@ -906,8 +912,11 @@ class HSRManager(TaskExecuteBase):
         self.script_info.status = "异常"
         logger.exception(f"HSR 任务出现异常：{e}")
         self._append_log(f"HSR 任务出现异常：{e}")
-        await Config.send_websocket_message(
+        from app.core.ws import Publisher, protocol
+        from app.models.schema import WSTaskNoticeData
+
+        await Publisher.send(
             id=self.task_info.task_id,
-            type="Info",
-            data={"Error": f"HSR 任务出现异常：{e}"},
+            type=protocol.TASK_NOTICE,
+            data=WSTaskNoticeData(level="error", message=f"HSR 任务出现异常：{e}"),
         )

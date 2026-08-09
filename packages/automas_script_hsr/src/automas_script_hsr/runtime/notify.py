@@ -35,6 +35,58 @@ _TEMPLATE_ENV = Environment(
     autoescape=select_autoescape(("html", "xml")),
 )
 
+_NOTIFY_V2_FIELDS = {
+    "SendTaskResultTime": "send_task_result_time",
+    "IfSendStatistic": "if_send_statistic",
+    "IfSendMail": "if_send_mail",
+    "ToAddress": "to_address",
+    "IfServerChan": "if_server_chan",
+    "ServerChanKey": "server_chan_key",
+    "IfKoishiSupport": "if_koishi_support",
+}
+
+
+def _global_notify_value(key: str, default: Any = None) -> Any:
+    """Read Config V2 notification fields, then the legacy Config wire."""
+
+    setting = getattr(Config, "setting", None)
+    notify = getattr(setting, "notify", None)
+    v2_name = _NOTIFY_V2_FIELDS.get(key)
+    if notify is not None and v2_name is not None:
+        value = getattr(notify, v2_name, None)
+        if value is not None:
+            return value
+
+    getter = getattr(Config, "get", None)
+    if callable(getter):
+        try:
+            return getter("Notify", key)
+        except Exception:
+            pass
+    return default
+
+
+def _global_custom_webhooks() -> list[Any]:
+    """Return Config V2 custom webhooks, with a legacy collection fallback."""
+
+    setting = getattr(Config, "setting", None)
+    collection = getattr(setting, "custom_webhooks", None)
+    values = getattr(collection, "values", None)
+    if callable(values):
+        try:
+            return list(values())
+        except Exception:
+            pass
+
+    legacy_collection = getattr(Config, "Notify_CustomWebhooks", None)
+    values = getattr(legacy_collection, "values", None)
+    if callable(values):
+        try:
+            return list(values())
+        except Exception:
+            pass
+    return []
+
 
 def render_hsr_mail_template(name: str, context: dict[str, Any]) -> str:
     """渲染 HSR 插件随包分发的邮件模板。"""
@@ -67,9 +119,9 @@ async def push_notification(
     logger.info(f"开始推送通知, 模式: {mode}, 标题: {title}")
 
     if mode == "代理结果" and (
-        Config.get("Notify", "SendTaskResultTime") == "任何时刻"
+        _global_notify_value("SendTaskResultTime") == "任何时刻"
         or (
-            Config.get("Notify", "SendTaskResultTime") == "仅失败时"
+            _global_notify_value("SendTaskResultTime") == "仅失败时"
             and message["uncompleted_count"] != 0
         )
     ):
@@ -81,22 +133,22 @@ async def push_notification(
         message_html = render_hsr_mail_template("result.html", message)
         serverchan_message = message_text.replace("\n", "\n\n")
 
-        if Config.get("Notify", "IfSendMail"):
+        if _global_notify_value("IfSendMail"):
             await Notify.send_mail(
-                "网页", title, message_html, Config.get("Notify", "ToAddress")
+                "网页", title, message_html, _global_notify_value("ToAddress", "")
             )
 
-        if Config.get("Notify", "IfServerChan"):
+        if _global_notify_value("IfServerChan"):
             await Notify.ServerChanPush(
                 title,
                 f"{serverchan_message}\n\nAUTO-MAS 敬上",
-                Config.get("Notify", "ServerChanKey"),
+                _global_notify_value("ServerChanKey", ""),
             )
 
-        for webhook in Config.Notify_CustomWebhooks.values():
+        for webhook in _global_custom_webhooks():
             await Notify.WebhookPush(title, f"{message_text}\n\nAUTO-MAS 敬上", webhook)
 
-        if Config.get("Notify", "IfKoishiSupport"):
+        if _global_notify_value("IfKoishiSupport"):
             await Notify.send_koishi(f"{title}\n\n{message_text}\n\nAUTO-MAS 敬上")
 
     elif mode == "统计信息":
@@ -108,25 +160,25 @@ async def push_notification(
         message_html = render_hsr_mail_template("statistics.html", message)
         serverchan_message = message_text.replace("\n", "\n\n")
 
-        if Config.get("Notify", "IfSendStatistic"):
-            if Config.get("Notify", "IfSendMail"):
+        if _global_notify_value("IfSendStatistic"):
+            if _global_notify_value("IfSendMail"):
                 await Notify.send_mail(
-                    "网页", title, message_html, Config.get("Notify", "ToAddress")
+                    "网页", title, message_html, _global_notify_value("ToAddress", "")
                 )
 
-            if Config.get("Notify", "IfServerChan"):
+            if _global_notify_value("IfServerChan"):
                 await Notify.ServerChanPush(
                     title,
                     f"{serverchan_message}\n\nAUTO-MAS 敬上",
-                    Config.get("Notify", "ServerChanKey"),
+                    _global_notify_value("ServerChanKey", ""),
                 )
 
-            for webhook in Config.Notify_CustomWebhooks.values():
+            for webhook in _global_custom_webhooks():
                 await Notify.WebhookPush(
                     title, f"{message_text}\n\nAUTO-MAS 敬上", webhook
                 )
 
-            if Config.get("Notify", "IfKoishiSupport"):
+            if _global_notify_value("IfKoishiSupport"):
                 await Notify.send_koishi(f"{title}\n\n{message_text}\n\nAUTO-MAS 敬上")
 
         if (

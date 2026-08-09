@@ -32,7 +32,7 @@
 
 ### 发行
 
-- `automas-script-hsr` 升级到 `0.1.8`；`automas-hsr-adapter-sra`、
+- `automas-script-hsr` 升级到 `0.1.9`；`automas-hsr-adapter-sra`、
   `automas-hsr-adapter-m7a` 与一键安装元包 `automas-hsr` 升级到 `0.1.9`。
 - 适配器最低依赖提升为 core `0.1.8`；元包最低版本锁定为 core `0.1.8`、
   SRA/M7A `0.1.9`。
