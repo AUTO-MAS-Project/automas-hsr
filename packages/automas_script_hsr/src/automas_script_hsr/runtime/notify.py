@@ -133,16 +133,16 @@ async def push_notification(
         message_html = render_hsr_mail_template("result.html", message)
         serverchan_message = message_text.replace("\n", "\n\n")
 
-        if _global_notify_value("IfSendMail"):
-            await Notify.send_mail(
-                "网页", title, message_html, _global_notify_value("ToAddress", "")
-            )
+        to_address = _global_notify_value("ToAddress")
+        if _global_notify_value("IfSendMail") and to_address:
+            await Notify.send_mail("网页", title, message_html, to_address)
 
-        if _global_notify_value("IfServerChan"):
+        server_chan_key = _global_notify_value("ServerChanKey")
+        if _global_notify_value("IfServerChan") and server_chan_key:
             await Notify.ServerChanPush(
                 title,
                 f"{serverchan_message}\n\nAUTO-MAS 敬上",
-                _global_notify_value("ServerChanKey", ""),
+                server_chan_key,
             )
 
         for webhook in _global_custom_webhooks():
@@ -161,16 +161,16 @@ async def push_notification(
         serverchan_message = message_text.replace("\n", "\n\n")
 
         if _global_notify_value("IfSendStatistic"):
-            if _global_notify_value("IfSendMail"):
-                await Notify.send_mail(
-                    "网页", title, message_html, _global_notify_value("ToAddress", "")
-                )
+            to_address = _global_notify_value("ToAddress")
+            if _global_notify_value("IfSendMail") and to_address:
+                await Notify.send_mail("网页", title, message_html, to_address)
 
-            if _global_notify_value("IfServerChan"):
+            server_chan_key = _global_notify_value("ServerChanKey")
+            if _global_notify_value("IfServerChan") and server_chan_key:
                 await Notify.ServerChanPush(
                     title,
                     f"{serverchan_message}\n\nAUTO-MAS 敬上",
-                    _global_notify_value("ServerChanKey", ""),
+                    server_chan_key,
                 )
 
             for webhook in _global_custom_webhooks():
